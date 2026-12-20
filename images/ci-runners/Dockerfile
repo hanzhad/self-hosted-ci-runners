@@ -12,7 +12,7 @@ COPY internal ./internal
 RUN CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w -X main.version=${VERSION} -X main.commit=${COMMIT}" -o /out/ci-runners ./cmd/ci-runners
 
 FROM alpine:3.24
-RUN apk add --no-cache ca-certificates git docker-cli \
+RUN apk add --no-cache ca-certificates git docker-cli tini \
     && addgroup -g 65532 -S ci-api \
     && adduser -u 65532 -S -G ci-api -H -s /sbin/nologin ci-runners \
     && mkdir -p /run/ci-runners /var/lib/ci-runners \
@@ -20,5 +20,5 @@ RUN apk add --no-cache ca-certificates git docker-cli \
 COPY --from=builder /out/ci-runners /usr/local/bin/ci-runners
 USER 65532:65532
 EXPOSE 47291
-ENTRYPOINT ["/usr/local/bin/ci-runners"]
+ENTRYPOINT ["/sbin/tini", "--", "/usr/local/bin/ci-runners"]
 CMD ["daemon"]
