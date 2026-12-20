@@ -2,6 +2,7 @@ services:
   orchestrator:
     image: ghcr.io/hanzhad/self-hosted-ci-runners/orchestrator:${CI_RUNNERS_VERSION:-latest}
     container_name: ci-runners
+    init: true
     build:
       context: .
       dockerfile: images/ci-runners/Dockerfile
