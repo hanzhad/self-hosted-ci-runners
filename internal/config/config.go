@@ -111,6 +111,8 @@ type Config struct {
 	Repos                   []string              `yaml:"repos"`
 	Slots                   SlotsConfig           `yaml:"slots"`
 	LabelAliases            map[string]SlotClass  `yaml:"label_aliases"`
+	PoolMemoryMiB           int                   `yaml:"pool_memory_mib,omitempty"`
+	PoolCPUs                int                   `yaml:"pool_cpus,omitempty"`
 	MemoryFloorMiB          int                   `yaml:"memory_floor_mib"`
 	MaxLoadAvg              float64               `yaml:"max_load_avg"`
 	PollIntervalSeconds     int                   `yaml:"poll_interval_seconds"`
@@ -611,6 +613,12 @@ func (c Config) Validate() error {
 		}
 	}
 
+	if c.PoolMemoryMiB < 0 {
+		errs = append(errs, fmt.Errorf("pool_memory_mib must be >= 0 (got %d)", c.PoolMemoryMiB))
+	}
+	if c.PoolCPUs < 0 {
+		errs = append(errs, fmt.Errorf("pool_cpus must be >= 0 (got %d)", c.PoolCPUs))
+	}
 	if c.MemoryFloorMiB < 0 {
 		errs = append(errs, fmt.Errorf("memory_floor_mib must be >= 0 (got %d)", c.MemoryFloorMiB))
 	}

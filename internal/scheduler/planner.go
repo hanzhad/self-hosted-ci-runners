@@ -153,14 +153,16 @@ type EligibleJob struct {
 
 // TickPlan is the output of one Planner.PlanTick evaluation.
 type TickPlan struct {
-	Spawns         []SpawnAction
-	Reaps          []ReapAction
-	Draining       *DrainState
-	Waiting        string
-	SlotUsage      map[config.SlotClass]int
-	ActiveBusy     map[string]time.Duration
-	NonLocalQueued int
-	EligibleQueue  []EligibleJob
+	Spawns             []SpawnAction
+	Reaps              []ReapAction
+	Draining           *DrainState
+	Waiting            string
+	SlotUsage          map[config.SlotClass]int
+	CommittedMemoryMiB int
+	CommittedCPUs      int
+	ActiveBusy         map[string]time.Duration
+	NonLocalQueued     int
+	EligibleQueue      []EligibleJob
 }
 
 // PlannerOption configures optional behavior on Planner.
@@ -238,6 +240,7 @@ func (p *Planner) PlanTick(in TickInput) TickPlan {
 	activePodNames := make(map[string]bool, len(in.ActivePods))
 	activeRunnerNames := make(map[string]bool, len(in.ActivePods))
 	activeMemMiB := 0
+	activeCPUs := 0
 
 	for _, pod := range in.ActivePods {
 		if pod.JobID != 0 {
@@ -251,7 +254,10 @@ func (p *Planner) PlanTick(in TickInput) TickPlan {
 		}
 		plan.SlotUsage[pod.SlotClass]++
 		activeMemMiB += podMemoryMiB(in.Config, pod)
+		activeCPUs += podCPUs(in.Config, pod)
 	}
+	plan.CommittedMemoryMiB = activeMemMiB
+	plan.CommittedCPUs = activeCPUs
 
 	// Clear BusySince and QuietTicks entries for pods that have exited ActivePods.
 	for runnerName := range p.State.BusySince {
@@ -519,6 +525,12 @@ func (p *Planner) PlanTick(in TickInput) TickPlan {
 		if in.LoadAvg1m != nil && in.Config.MaxLoadAvg > 0 && *in.LoadAvg1m > in.Config.MaxLoadAvg {
 			return "load", false
 		}
+		if in.Config.PoolMemoryMiB > 0 && activeMemMiB+spec.MemoryMiB > in.Config.PoolMemoryMiB {
+			return "memory", false
+		}
+		if in.Config.PoolCPUs > 0 && activeCPUs+spec.CPUs > in.Config.PoolCPUs {
+			return "cpu", false
+		}
 		if memAvail != nil && (*memAvail-spec.MemoryMiB) < in.Config.MemoryFloorMiB {
 			return "memory", false
 		}
@@ -545,6 +557,9 @@ func (p *Planner) PlanTick(in TickInput) TickPlan {
 		plan.SlotUsage[slotClass]++
 		activeCount++
 		activeMemMiB += spec.MemoryMiB
+		activeCPUs += spec.CPUs
+		plan.CommittedMemoryMiB = activeMemMiB
+		plan.CommittedCPUs = activeCPUs
 		if memAvail != nil {
 			*memAvail -= spec.MemoryMiB
 		}
@@ -764,6 +779,20 @@ func podMemoryMiB(cfg config.Config, pod PodState) int {
 	}
 	if spec, ok := cfg.SlotSpecFor(pod.SlotClass); ok && spec.MemoryMiB > 0 {
 		return spec.MemoryMiB
+	}
+	return 0
+}
+
+func podCPUs(cfg config.Config, pod PodState) int {
+	cls := pod.JobClass
+	if cls == "" {
+		cls = pod.SlotClass
+	}
+	if spec, ok := cfg.SlotSpecFor(cls); ok && spec.CPUs > 0 {
+		return spec.CPUs
+	}
+	if spec, ok := cfg.SlotSpecFor(pod.SlotClass); ok && spec.CPUs > 0 {
+		return spec.CPUs
 	}
 	return 0
 }
