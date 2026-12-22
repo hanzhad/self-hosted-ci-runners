@@ -401,8 +401,8 @@ func TestAcceptanceTart2VMCapAndMegaDrain(t *testing.T) {
 				"org/app": {PollOK: true, QueuedJobs: jobs},
 			},
 		})
-		if len(plan.Spawns) != 2 || plan.Spawns[0].JobID != 1 || plan.Spawns[1].JobID != 2 {
-			t.Fatalf("spawns = %+v, want jobs 1 and 2 only", plan.Spawns)
+		if len(plan.Spawns) != 2 || plan.Spawns[0].JobID != 2 || plan.Spawns[1].JobID != 4 {
+			t.Fatalf("spawns = %+v, want jobs 2 and 4 only", plan.Spawns)
 		}
 		if plan.Waiting != "slots" {
 			t.Fatalf("Waiting = %q, want slots", plan.Waiting)

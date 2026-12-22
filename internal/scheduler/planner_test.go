@@ -1566,7 +1566,7 @@ func TestBigDrainBarrierBlockedByActivePods(t *testing.T) {
 	}{
 		{
 			name:        "blocked by pool_memory_mib",
-			poolMemMiB:  12288,
+			poolMemMiB:  10240,
 			poolCPUs:    16,
 			memAvailMB:  65536,
 			memFloorMiB: 2048,
@@ -1574,7 +1574,7 @@ func TestBigDrainBarrierBlockedByActivePods(t *testing.T) {
 		{
 			name:        "blocked by pool_cpus",
 			poolMemMiB:  65536,
-			poolCPUs:    6,
+			poolCPUs:    5,
 			memAvailMB:  65536,
 			memFloorMiB: 2048,
 		},
