@@ -15,11 +15,12 @@ import (
 )
 
 const (
-	loopCtlGetFree   = 0x4C82
-	loopControlPath  = "/dev/loop-control"
-	loopControlMajor = 10
-	loopControlMinor = 237
-	loopBlockMajor   = 7
+	loopCtlGetFree        = 0x4C82
+	loopControlPath       = "/dev/loop-control"
+	loopControlMajor      = 10
+	loopControlMinor      = 237
+	loopBlockMajor        = 7
+	aptExtendedStatesPath = "/var/lib/apt/extended_states"
 )
 
 // WithScopedUmask runs fn under a temporary process umask and restores the prior mask.
@@ -34,14 +35,23 @@ func ChownSocket(path string, uid, gid int) error {
 	return os.Chown(path, uid, gid)
 }
 
-// PrepareKataFS unmounts maskedPaths/readonlyPaths and remounts /sys and /sys/fs/cgroup rw.
+// PrepareKataFS unmounts maskedPaths/readonlyPaths, remounts /sys and /sys/fs/cgroup rw,
+// and materializes lower-layer apt state files into the upper overlay layer.
 func PrepareKataFS() error {
-	return prepareKataFSWith(syscall.Unmount, syscall.Mount)
+	return prepareKataFSWithPaths(syscall.Unmount, syscall.Mount, []string{aptExtendedStatesPath})
 }
 
 func prepareKataFSWith(
 	unmount func(target string, flags int) error,
 	mount func(source, target, fstype string, flags uintptr, data string) error,
+) error {
+	return prepareKataFSWithPaths(unmount, mount, nil)
+}
+
+func prepareKataFSWithPaths(
+	unmount func(target string, flags int) error,
+	mount func(source, target, fstype string, flags uintptr, data string) error,
+	copyUpPaths []string,
 ) error {
 	unmountPaths := []string{
 		"/proc/sys",
@@ -65,6 +75,41 @@ func prepareKataFSWith(
 		if err := mount("", rwPath, "", syscall.MS_REMOUNT, ""); err != nil {
 			return fmt.Errorf("remount %s rw: %w", rwPath, err)
 		}
+	}
+	for _, p := range copyUpPaths {
+		if err := materializeUpperLayerFile(p); err != nil {
+			return fmt.Errorf("materialize %s: %w", p, err)
+		}
+	}
+	return nil
+}
+
+// materializeUpperLayerFile replaces a regular file via unlink and rewrite so Kata
+// overlayfs creates an upper-layer inode instead of returning EIO on in-place updates.
+func materializeUpperLayerFile(path string) error {
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("lstat %s: %w", path, err)
+	}
+	if !info.Mode().IsRegular() {
+		return nil
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return fmt.Errorf("read %s: %w", path, err)
+	}
+	if err := os.Remove(path); err != nil {
+		return fmt.Errorf("remove %s: %w", path, err)
+	}
+	mode := info.Mode().Perm()
+	if err := os.WriteFile(path, data, mode); err != nil {
+		return fmt.Errorf("write %s: %w", path, err)
+	}
+	if err := os.Chmod(path, mode); err != nil {
+		return fmt.Errorf("chmod %s: %w", path, err)
 	}
 	return nil
 }
