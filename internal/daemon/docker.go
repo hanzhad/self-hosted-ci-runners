@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
 	"strconv"
 	"strings"
@@ -581,4 +582,40 @@ func isNoSuchContainer(output string, err error) bool {
 
 func repoSlug(repo string) string {
 	return strings.ReplaceAll(strings.TrimSpace(repo), "/", "-")
+}
+
+// readContainerMemoryPeakMiB performs a best-effort Linux cgroup v2 memory.peak lookup.
+// It returns (0, false) safely when unavailable or on non-Linux/VM runtimes.
+func readContainerMemoryPeakMiB(ctx context.Context, podName string) (int, bool) {
+	name := strings.TrimSpace(podName)
+	if name == "" {
+		return 0, false
+	}
+	out, err := exec.CommandContext(ctx, "docker", "inspect", "--format", "{{.Id}}", name).Output()
+	if err != nil {
+		return 0, false
+	}
+	id := strings.TrimSpace(string(out))
+	if id == "" {
+		return 0, false
+	}
+	candidates := []string{
+		"/sys/fs/cgroup/system.slice/docker-" + id + ".scope/memory.peak",
+		"/sys/fs/cgroup/docker/" + id + "/memory.peak",
+	}
+	for _, p := range candidates {
+		raw, readErr := os.ReadFile(p)
+		if readErr != nil {
+			continue
+		}
+		bytesPeak, parseErr := strconv.ParseInt(strings.TrimSpace(string(raw)), 10, 64)
+		if parseErr != nil || bytesPeak <= 0 {
+			continue
+		}
+		mib := int(bytesPeak / (1024 * 1024))
+		if mib > 0 {
+			return mib, true
+		}
+	}
+	return 0, false
 }
