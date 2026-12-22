@@ -459,6 +459,7 @@ func (d *Daemon) RunOnce(ctx context.Context) (time.Duration, error) {
 			Version:           d.version,
 			OwnerTokens:       ownerTokens,
 			Slots:             buildSlotsStatus(tickCfg, nil),
+			Pool:              buildPoolStatus(tickCfg, 0, 0),
 			Pods:              make([]PodStatus, 0),
 			Queue:             make([]QueueItemStatus, 0),
 			NonLocalQueued:    0,
@@ -638,10 +639,14 @@ func (d *Daemon) RunOnce(ctx context.Context) (time.Duration, error) {
 	isVM := d.runtimeProfile.IsVM()
 	spawnedPods := make([]scheduler.PodState, 0, len(plan.Spawns))
 	spawnedJobIDs := make(map[int64]bool, len(plan.Spawns))
+	poolMemUsed := plan.CommittedMemoryMiB
+	poolCPUsUsed := plan.CommittedCPUs
 	for i, sp := range plan.Spawns {
 		if d.Paused() {
 			for _, rem := range plan.Spawns[i:] {
 				d.planner.ClearIssued(rem.JobID)
+				poolMemUsed -= rem.MemoryMiB
+				poolCPUsUsed -= rem.CPUs
 			}
 			paused = true
 			if plan.Waiting == "" {
@@ -654,6 +659,8 @@ func (d *Daemon) RunOnce(ctx context.Context) (time.Duration, error) {
 		if egressMode == config.EgressModeDirect && !isVM {
 			if checkErr := d.directEgressCheck(ctx); checkErr != nil {
 				d.planner.ClearIssued(sp.JobID)
+				poolMemUsed -= sp.MemoryMiB
+				poolCPUsUsed -= sp.CPUs
 				d.logf("%s: direct egress check failed for job %d (rolled back issued): %v", sp.Repo, sp.JobID, checkErr)
 				continue
 			}
@@ -662,6 +669,8 @@ func (d *Daemon) RunOnce(ctx context.Context) (time.Duration, error) {
 		jit, jitErr := d.forge.CreateJITConfig(ctx, sp.Repo, sp.RunnerName, sp.JobLabels)
 		if jitErr != nil {
 			d.planner.ClearIssued(sp.JobID)
+			poolMemUsed -= sp.MemoryMiB
+			poolCPUsUsed -= sp.CPUs
 			d.logf("%s: CreateJITConfig for job %d failed (rolled back issued): %v", sp.Repo, sp.JobID, jitErr)
 			continue
 		}
@@ -669,6 +678,8 @@ func (d *Daemon) RunOnce(ctx context.Context) (time.Duration, error) {
 		if d.Paused() {
 			for _, rem := range plan.Spawns[i:] {
 				d.planner.ClearIssued(rem.JobID)
+				poolMemUsed -= rem.MemoryMiB
+				poolCPUsUsed -= rem.CPUs
 			}
 			paused = true
 			if plan.Waiting == "" {
@@ -701,6 +712,8 @@ func (d *Daemon) RunOnce(ctx context.Context) (time.Duration, error) {
 			netAlloc, netErr := d.podNet.Allocate(ctx, sp.RunnerName)
 			if netErr != nil {
 				d.planner.ClearIssued(sp.JobID)
+				poolMemUsed -= sp.MemoryMiB
+				poolCPUsUsed -= sp.CPUs
 				d.logf("%s: allocate pod network for job %d failed (rolled back issued): %v", sp.Repo, sp.JobID, netErr)
 				continue
 			}
@@ -728,6 +741,8 @@ func (d *Daemon) RunOnce(ctx context.Context) (time.Duration, error) {
 					}
 				}
 				d.planner.ClearIssued(sp.JobID)
+				poolMemUsed -= sp.MemoryMiB
+				poolCPUsUsed -= sp.CPUs
 				d.logf("%s: prepare git seed for job %d failed (rolled back): %v", sp.Repo, sp.JobID, seedErr)
 				continue
 			}
@@ -748,6 +763,8 @@ func (d *Daemon) RunOnce(ctx context.Context) (time.Duration, error) {
 				}
 			}
 			d.planner.ClearIssued(sp.JobID)
+			poolMemUsed -= sp.MemoryMiB
+			poolCPUsUsed -= sp.CPUs
 			if errors.Is(runErr, vm.ErrCapacityReached) {
 				plan.Waiting = "slots"
 			}
@@ -907,6 +924,7 @@ func (d *Daemon) RunOnce(ctx context.Context) (time.Duration, error) {
 		Version:           d.version,
 		OwnerTokens:       ownerTokens,
 		Slots:             buildSlotsStatus(tickCfg, usedSlots),
+		Pool:              buildPoolStatus(tickCfg, poolMemUsed, poolCPUsUsed),
 		Pods:              podStatuses,
 		Queue:             queueStatuses,
 		NonLocalQueued:    plan.NonLocalQueued,
