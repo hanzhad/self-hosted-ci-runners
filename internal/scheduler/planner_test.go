@@ -332,8 +332,9 @@ func TestMemoryAndLoadAdmissionAndNilHandling(t *testing.T) {
 
 	// In-tick memory decrement: 15000 MiB available, floor 2048 -> usable 12952 MiB.
 	// Job 1 (big 8192) spawns -> 15000 - 8192 = 6808 remaining.
-	// Job 2 (big 8192) rejected (6808 - 8192 < 2048).
-	// Job 3 (little 4096) spawns -> 6808 - 4096 = 2712 >= 2048.
+	// Job 2 (big 8192) is blocked by MemoryFloorMiB (6808 - 8192 < 2048),
+	// yet feasible on an empty host (6808 + 8192 - 8192 = 6808 >= 2048).
+	// Unconditional big drain engages so job 3 (little) is not admitted.
 	p2 := NewPlanner(WithIDGenerator(seqIDGen()))
 	mem := 15000
 	planMem := p2.PlanTick(TickInput{
@@ -343,11 +344,11 @@ func TestMemoryAndLoadAdmissionAndNilHandling(t *testing.T) {
 		LoadAvg1m:     floatPtr(2.0),
 		RepoSnapshots: map[string]RepoSnapshot{"org/alpha": {PollOK: true, QueuedJobs: jobs}},
 	})
-	if len(planMem.Spawns) != 2 {
-		t.Fatalf("memory admission: got %d spawns, want 2 (%+v)", len(planMem.Spawns), planMem.Spawns)
+	if len(planMem.Spawns) != 1 || planMem.Spawns[0].JobID != 1 {
+		t.Fatalf("memory admission with big drain: got %+v, want only job 1", planMem.Spawns)
 	}
-	if planMem.Spawns[0].JobID != 1 || planMem.Spawns[1].JobID != 3 {
-		t.Fatalf("unexpected spawned jobs: %+v", planMem.Spawns)
+	if planMem.Draining == nil || planMem.Draining.Ref != "2/2" || planMem.Waiting != "draining" {
+		t.Fatalf("memory admission with big drain: Draining=%+v Waiting=%q, want ref 2/2 and draining", planMem.Draining, planMem.Waiting)
 	}
 	if mem != 15000 {
 		t.Fatalf("caller MemoryAvailMB mutated to %d", mem)
@@ -868,11 +869,11 @@ func TestRoutingDefaultSelfHostedHostTagAndCaseInsensitive(t *testing.T) {
 		}
 
 		cases := []struct {
-			name     string
-			nodeSet  map[string]bool
-			labels   []string
-			wantCls  config.SlotClass
-			wantOK   bool
+			name    string
+			nodeSet map[string]bool
+			labels  []string
+			wantCls config.SlotClass
+			wantOK  bool
 		}{
 			{"x64 mixed case", x64Set, []string{"self-hosted", "Linux", "X64"}, config.SlotBig, true},
 			{"x64 lowercase", x64Set, []string{"self-hosted", "linux", "x64"}, config.SlotBig, true},
@@ -1187,8 +1188,8 @@ func TestVMProfileRoutingAndTartConcurrencyCap(t *testing.T) {
 			Config:        cfg,
 			RepoSnapshots: map[string]RepoSnapshot{"org/alpha": {PollOK: true, QueuedJobs: jobs}},
 		})
-		if len(plan.Spawns) != 2 || plan.Spawns[0].JobID != 1 || plan.Spawns[1].JobID != 2 {
-			t.Fatalf("empty tart host: spawns = %+v, want jobs 1 and 2", plan.Spawns)
+		if len(plan.Spawns) != 2 || plan.Spawns[0].JobID != 1 || plan.Spawns[1].JobID != 3 {
+			t.Fatalf("empty tart host: spawns = %+v, want jobs 1 and 3 (big before little)", plan.Spawns)
 		}
 		if plan.Waiting != "slots" {
 			t.Fatalf("empty tart host: Waiting = %q, want slots", plan.Waiting)
@@ -1308,7 +1309,7 @@ func TestPoolAdmissionBinPackingAndCommittedUsage(t *testing.T) {
 				jobs: []forge.WorkflowJob{
 					makeJob(1, "big", 0), makeJob(2, "big", 1), makeJob(3, "big", 2),
 				},
-				wantSpawns: 2, wantMemMiB: 16384, wantCPUs: 8, wantWaiting: "memory",
+				wantSpawns: 2, wantMemMiB: 16384, wantCPUs: 8, wantWaiting: "draining",
 			},
 			{
 				name: "1 big and 2 little fit in 16384/8",
@@ -1370,8 +1371,8 @@ func TestPoolAdmissionBinPackingAndCommittedUsage(t *testing.T) {
 				"org/alpha": {PollOK: true, QueuedJobs: []forge.WorkflowJob{makeJob(12, "big", 0)}},
 			},
 		})
-		if len(plan.Spawns) != 0 || plan.Waiting != "memory" {
-			t.Fatalf("spawns=%d Waiting=%q, want 0 and memory", len(plan.Spawns), plan.Waiting)
+		if len(plan.Spawns) != 0 || plan.Draining == nil || plan.Draining.Ref != "12/12" || plan.Waiting != "draining" {
+			t.Fatalf("spawns=%d draining=%+v Waiting=%q, want 0 spawns, draining ref 12/12, and draining", len(plan.Spawns), plan.Draining, plan.Waiting)
 		}
 		if plan.CommittedMemoryMiB != 12288 || plan.CommittedCPUs != 6 {
 			t.Fatalf("committed = (%d MiB, %d CPUs), want (12288, 6)", plan.CommittedMemoryMiB, plan.CommittedCPUs)
@@ -1491,6 +1492,329 @@ func TestMegaDrainSkipsInfeasiblePoolLimits(t *testing.T) {
 			}
 			if len(plan.Spawns) != 1 || plan.Spawns[0].JobID != 3 {
 				t.Fatalf("Spawns = %+v, want 1 spawn for job 3", plan.Spawns)
+			}
+		})
+	}
+}
+
+func TestEligibleQueueClassPriorityAndFIFO(t *testing.T) {
+	cfg := testConfig()
+	cfg.Slots.Little.Count = 4
+	cfg.Slots.Big.Count = 4
+	cfg.Slots.Mega.Count = 2
+	t0 := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+
+	p := NewPlanner(WithIDGenerator(seqIDGen()))
+	plan := p.PlanTick(TickInput{
+		Now:           t0,
+		Config:        cfg,
+		MemoryAvailMB: intPtr(65536),
+		LoadAvg1m:     floatPtr(1.0),
+		Paused:        true,
+		RepoSnapshots: map[string]RepoSnapshot{
+			"org/beta": {
+				PollOK: true,
+				QueuedJobs: []forge.WorkflowJob{
+					// Oldest job is little; must still sort after big and mega.
+					{ID: 1, RunID: 1, Status: "queued", Labels: []string{"self-hosted", "Linux", "little"}, CreatedAt: t0.Add(-60 * time.Second)},
+					{ID: 2, RunID: 2, Status: "queued", Labels: []string{"self-hosted", "Linux", "big"}, CreatedAt: t0.Add(-20 * time.Second)},
+					// Equal anchor with org/alpha job 4; org/alpha sorts before org/beta.
+					{ID: 3, RunID: 3, Status: "queued", Labels: []string{"self-hosted", "Linux", "mega"}, CreatedAt: t0.Add(-10 * time.Second)},
+					{ID: 6, RunID: 6, Status: "queued", Labels: []string{"self-hosted", "Linux", "little"}, CreatedAt: t0.Add(-30 * time.Second)},
+				},
+			},
+			"org/alpha": {
+				PollOK: true,
+				QueuedJobs: []forge.WorkflowJob{
+					// Newer mega still precedes older big and little.
+					{ID: 4, RunID: 4, Status: "queued", Labels: []string{"self-hosted", "Linux", "mega"}, CreatedAt: t0.Add(-10 * time.Second)},
+					{ID: 5, RunID: 5, Status: "queued", Labels: []string{"self-hosted", "Linux", "mega"}, CreatedAt: t0.Add(-5 * time.Second)},
+					// Two big jobs sharing anchor and repo; Job.ID ASC breaks ties.
+					{ID: 8, RunID: 8, Status: "queued", Labels: []string{"self-hosted", "Linux", "big"}, CreatedAt: t0.Add(-20 * time.Second)},
+					{ID: 7, RunID: 7, Status: "queued", Labels: []string{"self-hosted", "Linux", "big"}, CreatedAt: t0.Add(-20 * time.Second)},
+					{ID: 9, RunID: 9, Status: "queued", Labels: []string{"self-hosted", "Linux", "little"}, CreatedAt: t0.Add(-30 * time.Second)},
+				},
+			},
+		},
+	})
+
+	if len(plan.Spawns) != 0 {
+		t.Fatalf("expected 0 spawns when paused, got %d", len(plan.Spawns))
+	}
+	gotOrder := make([]int64, len(plan.EligibleQueue))
+	for i, ej := range plan.EligibleQueue {
+		gotOrder[i] = ej.Job.ID
+	}
+	// Expected: mega [4 (alpha,-10s), 3 (beta,-10s), 5 (alpha,-5s)],
+	// big [7 (alpha,-20s), 8 (alpha,-20s), 2 (beta,-20s)],
+	// little [1 (beta,-60s), 9 (alpha,-30s), 6 (beta,-30s)].
+	wantOrder := []int64{4, 3, 5, 7, 8, 2, 1, 9, 6}
+	if !slices.Equal(gotOrder, wantOrder) {
+		t.Fatalf("EligibleQueue order = %v, want %v", gotOrder, wantOrder)
+	}
+}
+
+func TestBigDrainBarrierBlockedByActivePods(t *testing.T) {
+	t0 := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+
+	cases := []struct {
+		name        string
+		poolMemMiB  int
+		poolCPUs    int
+		memAvailMB  int
+		memFloorMiB int
+	}{
+		{
+			name:        "blocked by pool_memory_mib",
+			poolMemMiB:  10240,
+			poolCPUs:    16,
+			memAvailMB:  65536,
+			memFloorMiB: 2048,
+		},
+		{
+			name:        "blocked by pool_cpus",
+			poolMemMiB:  65536,
+			poolCPUs:    5,
+			memAvailMB:  65536,
+			memFloorMiB: 2048,
+		},
+		{
+			name:        "blocked by memory_floor_mib",
+			poolMemMiB:  0,
+			poolCPUs:    0,
+			memAvailMB:  9000,
+			memFloorMiB: 2048,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := testConfig()
+			cfg.Slots.Little = config.SlotSpec{Count: 4, CPUs: 2, MemoryMiB: 4096, MaxBusySeconds: 1800}
+			cfg.Slots.Big = config.SlotSpec{Count: 2, CPUs: 4, MemoryMiB: 8192, MaxBusySeconds: 2700, StealAfterSeconds: 30}
+			cfg.PoolMemoryMiB = tc.poolMemMiB
+			cfg.PoolCPUs = tc.poolCPUs
+			cfg.MemoryFloorMiB = tc.memFloorMiB
+
+			activeLittle := PodState{
+				Name:       "little-1",
+				RunnerName: "little-1",
+				Repo:       "org/alpha",
+				JobID:      1,
+				SlotClass:  config.SlotLittle,
+				JobClass:   config.SlotLittle,
+				CreatedAt:  t0.Add(-1 * time.Minute),
+			}
+			littleQueued := forge.WorkflowJob{
+				ID:        10,
+				RunID:     10,
+				Repo:      "org/alpha",
+				Status:    "queued",
+				Labels:    []string{"self-hosted", "Linux", "little"},
+				CreatedAt: t0.Add(-30 * time.Second),
+			}
+			bigQueued := forge.WorkflowJob{
+				ID:        20,
+				RunID:     200,
+				Repo:      "org/alpha",
+				Status:    "queued",
+				Labels:    []string{"self-hosted", "Linux", "big"},
+				CreatedAt: t0,
+			}
+
+			p := NewPlanner(WithIDGenerator(seqIDGen()))
+			plan := p.PlanTick(TickInput{
+				Now:           t0,
+				Config:        cfg,
+				MemoryAvailMB: intPtr(tc.memAvailMB),
+				ActivePods:    []PodState{activeLittle},
+				RepoSnapshots: map[string]RepoSnapshot{
+					"org/alpha": {PollOK: true, QueuedJobs: []forge.WorkflowJob{littleQueued, bigQueued}},
+				},
+			})
+
+			if len(plan.Spawns) != 0 {
+				t.Fatalf("expected 0 spawns while big drain is active, got %+v", plan.Spawns)
+			}
+			if plan.Draining == nil {
+				t.Fatalf("expected plan.Draining != nil")
+			}
+			if plan.Draining.Repo != "org/alpha" || plan.Draining.Ref != "200/20" {
+				t.Fatalf("unexpected Draining state: %+v", plan.Draining)
+			}
+			if plan.Waiting != "draining" {
+				t.Fatalf("Waiting = %q, want draining", plan.Waiting)
+			}
+
+			// Once active pod exits and memory frees, big spawns and Draining clears.
+			planAfter := p.PlanTick(TickInput{
+				Now:           t0.Add(60 * time.Second),
+				Config:        cfg,
+				MemoryAvailMB: intPtr(tc.memAvailMB + cfg.Slots.Little.MemoryMiB),
+				ActivePods:    nil,
+				RepoSnapshots: map[string]RepoSnapshot{
+					"org/alpha": {PollOK: true, QueuedJobs: []forge.WorkflowJob{bigQueued}},
+				},
+			})
+			if planAfter.Draining != nil {
+				t.Fatalf("expected Draining nil after host drained, got %+v", planAfter.Draining)
+			}
+			if len(planAfter.Spawns) != 1 || planAfter.Spawns[0].JobID != 20 || planAfter.Spawns[0].SlotClass != config.SlotBig {
+				t.Fatalf("expected big job 20 to spawn after drain, got %+v", planAfter.Spawns)
+			}
+		})
+	}
+}
+
+func TestBigPartialDrainAdmitsSecondBigWithoutDrainingFirst(t *testing.T) {
+	cfg := testConfig()
+	cfg.Slots.Little = config.SlotSpec{Count: 4, CPUs: 2, MemoryMiB: 4096, MaxBusySeconds: 1800}
+	cfg.Slots.Big = config.SlotSpec{Count: 2, CPUs: 4, MemoryMiB: 8192, MaxBusySeconds: 2700, StealAfterSeconds: 30}
+	cfg.PoolMemoryMiB = 16384
+	cfg.PoolCPUs = 8
+	cfg.MemoryFloorMiB = 2048
+	t0 := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+
+	activeBig := PodState{
+		Name:       "big-1",
+		RunnerName: "big-1",
+		Repo:       "org/alpha",
+		JobID:      1,
+		SlotClass:  config.SlotBig,
+		JobClass:   config.SlotBig,
+		CreatedAt:  t0.Add(-1 * time.Minute),
+	}
+	queuedLittle := forge.WorkflowJob{
+		ID:        2,
+		RunID:     2,
+		Repo:      "org/alpha",
+		Status:    "queued",
+		Labels:    []string{"self-hosted", "Linux", "little"},
+		CreatedAt: t0.Add(-10 * time.Second),
+	}
+	queuedBig := forge.WorkflowJob{
+		ID:        3,
+		RunID:     3,
+		Repo:      "org/alpha",
+		Status:    "queued",
+		Labels:    []string{"self-hosted", "Linux", "big"},
+		CreatedAt: t0,
+	}
+
+	p := NewPlanner(WithIDGenerator(seqIDGen()))
+	plan := p.PlanTick(TickInput{
+		Now:           t0,
+		Config:        cfg,
+		MemoryAvailMB: intPtr(32768),
+		ActivePods:    []PodState{activeBig},
+		RepoSnapshots: map[string]RepoSnapshot{
+			"org/alpha": {PollOK: true, QueuedJobs: []forge.WorkflowJob{queuedLittle, queuedBig}},
+		},
+	})
+
+	if plan.Draining != nil {
+		t.Fatalf("expected no drain when second big fits, got %+v", plan.Draining)
+	}
+	if len(plan.Spawns) != 1 || plan.Spawns[0].JobID != 3 || plan.Spawns[0].SlotClass != config.SlotBig {
+		t.Fatalf("expected second big (job 3) to spawn immediately, got %+v", plan.Spawns)
+	}
+	if plan.CommittedMemoryMiB != 16384 || plan.CommittedCPUs != 8 {
+		t.Fatalf("committed = (%d MiB, %d CPUs), want (16384, 8)", plan.CommittedMemoryMiB, plan.CommittedCPUs)
+	}
+}
+
+func TestBigDrainSkipsInfeasibleWithoutLivelock(t *testing.T) {
+	t0 := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+
+	cases := []struct {
+		name        string
+		poolMemMiB  int
+		poolCPUs    int
+		memAvailMB  int
+		memFloorMiB int
+		wantWaiting string
+	}{
+		{
+			name:        "big exceeds pool_memory_mib",
+			poolMemMiB:  6144,
+			poolCPUs:    16,
+			memAvailMB:  65536,
+			memFloorMiB: 2048,
+			wantWaiting: "memory",
+		},
+		{
+			name:        "big exceeds pool_cpus",
+			poolMemMiB:  65536,
+			poolCPUs:    3,
+			memAvailMB:  65536,
+			memFloorMiB: 2048,
+			wantWaiting: "cpu",
+		},
+		{
+			name:        "big violates memory_floor_mib on empty host",
+			poolMemMiB:  0,
+			poolCPUs:    0,
+			memAvailMB:  7000, // 7000 + 2048 (active little) - 8192 (big) = 956 < 2048
+			memFloorMiB: 2048,
+			wantWaiting: "memory",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := testConfig()
+			cfg.Slots.Little = config.SlotSpec{Count: 4, CPUs: 1, MemoryMiB: 2048, MaxBusySeconds: 1800}
+			cfg.Slots.Big = config.SlotSpec{Count: 2, CPUs: 4, MemoryMiB: 8192, MaxBusySeconds: 2700, StealAfterSeconds: 30}
+			cfg.PoolMemoryMiB = tc.poolMemMiB
+			cfg.PoolCPUs = tc.poolCPUs
+			cfg.MemoryFloorMiB = tc.memFloorMiB
+
+			activeLittle := PodState{
+				Name:       "little-1",
+				RunnerName: "little-1",
+				Repo:       "org/alpha",
+				JobID:      1,
+				SlotClass:  config.SlotLittle,
+				JobClass:   config.SlotLittle,
+				CreatedAt:  t0,
+			}
+
+			bigQueued := forge.WorkflowJob{
+				ID:        2,
+				RunID:     2,
+				Repo:      "org/alpha",
+				Status:    "queued",
+				Labels:    []string{"self-hosted", "Linux", "big"},
+				CreatedAt: t0,
+			}
+			littleQueued := forge.WorkflowJob{
+				ID:        3,
+				RunID:     3,
+				Repo:      "org/alpha",
+				Status:    "queued",
+				Labels:    []string{"self-hosted", "Linux", "little"},
+				CreatedAt: t0.Add(time.Second),
+			}
+
+			p := NewPlanner(WithIDGenerator(seqIDGen()))
+			plan := p.PlanTick(TickInput{
+				Now:           t0,
+				Config:        cfg,
+				MemoryAvailMB: intPtr(tc.memAvailMB),
+				ActivePods:    []PodState{activeLittle},
+				RepoSnapshots: map[string]RepoSnapshot{
+					"org/alpha": {PollOK: true, QueuedJobs: []forge.WorkflowJob{bigQueued, littleQueued}},
+				},
+			})
+
+			if plan.Draining != nil {
+				t.Fatalf("Draining = %+v, want nil when big is infeasible", plan.Draining)
+			}
+			if plan.Waiting != tc.wantWaiting {
+				t.Fatalf("Waiting = %q, want %q", plan.Waiting, tc.wantWaiting)
+			}
+			if len(plan.Spawns) != 1 || plan.Spawns[0].JobID != 3 {
+				t.Fatalf("Spawns = %+v, want 1 spawn for little job 3", plan.Spawns)
 			}
 		})
 	}

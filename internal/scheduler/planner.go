@@ -413,9 +413,13 @@ func (p *Planner) PlanTick(in TickInput) TickPlan {
 		}
 	}
 
-	// Sort eligible jobs deterministically: anchor ASC, Repo ASC, Job.ID ASC.
+	// Sort eligible jobs deterministically: class priority DESC (mega > big > little),
+	// then anchor ASC, Repo ASC, Job.ID ASC.
 	sort.Slice(plan.EligibleQueue, func(i, j int) bool {
 		a, b := plan.EligibleQueue[i], plan.EligibleQueue[j]
+		if pa, pb := classPriority(a.Class), classPriority(b.Class); pa != pb {
+			return pa > pb
+		}
 		if !a.Anchor.Equal(b.Anchor) {
 			return a.Anchor.Before(b.Anchor)
 		}
@@ -565,6 +569,44 @@ func (p *Planner) PlanTick(in TickInput) TickPlan {
 		}
 	}
 
+	checkEmptyHostFeasible := func(spec config.SlotSpec) (string, bool) {
+		if in.Config.PoolMemoryMiB > 0 && spec.MemoryMiB > in.Config.PoolMemoryMiB {
+			return "memory", false
+		}
+		if in.Config.PoolCPUs > 0 && spec.CPUs > in.Config.PoolCPUs {
+			return "cpu", false
+		}
+		if memAvail != nil && (*memAvail+activeMemMiB-spec.MemoryMiB) < in.Config.MemoryFloorMiB {
+			return "memory", false
+		}
+		return "", true
+	}
+
+	engageDrain := func(item EligibleJob) {
+		key := fmt.Sprintf("%s:%d/%d", item.Repo, item.Job.RunID, item.Job.ID)
+		since, ok := p.State.DrainSince[key]
+		if !ok {
+			since = in.Now
+		}
+		clear(p.State.DrainSince)
+		p.State.DrainSince[key] = since
+
+		dur := in.Now.Sub(since)
+		if dur < 0 {
+			dur = 0
+		}
+		plan.Draining = &DrainState{
+			Repo:    item.Repo,
+			Ref:     fmt.Sprintf("%d/%d", item.Job.RunID, item.Job.ID),
+			Since:   since,
+			Seconds: int(dur.Seconds()),
+			Overdue: dur >= warnDur,
+		}
+		plan.Waiting = "draining"
+		plan.CommittedMemoryMiB = activeMemMiB
+		plan.CommittedCPUs = activeCPUs
+	}
+
 	for _, item := range plan.EligibleQueue {
 		if _, alreadyIssued := p.State.Issued[item.Job.ID]; alreadyIssued {
 			continue
@@ -590,39 +632,11 @@ func (p *Planner) PlanTick(in TickInput) TickPlan {
 
 			if activeCount > 0 {
 				// Check feasibility before engaging drain barrier to avoid livelock.
-				if in.Config.PoolMemoryMiB > 0 && in.Config.Slots.Mega.MemoryMiB > in.Config.PoolMemoryMiB {
-					setWaiting("memory")
+				if reason, ok := checkEmptyHostFeasible(in.Config.Slots.Mega); !ok {
+					setWaiting(reason)
 					continue
 				}
-				if in.Config.PoolCPUs > 0 && in.Config.Slots.Mega.CPUs > in.Config.PoolCPUs {
-					setWaiting("cpu")
-					continue
-				}
-				if memAvail != nil && (*memAvail+activeMemMiB-in.Config.Slots.Mega.MemoryMiB) < in.Config.MemoryFloorMiB {
-					setWaiting("memory")
-					continue
-				}
-
-				key := fmt.Sprintf("%s:%d/%d", item.Repo, item.Job.RunID, item.Job.ID)
-				since, ok := p.State.DrainSince[key]
-				if !ok {
-					since = in.Now
-				}
-				clear(p.State.DrainSince)
-				p.State.DrainSince[key] = since
-
-				dur := in.Now.Sub(since)
-				if dur < 0 {
-					dur = 0
-				}
-				plan.Draining = &DrainState{
-					Repo:    item.Repo,
-					Ref:     fmt.Sprintf("%d/%d", item.Job.RunID, item.Job.ID),
-					Since:   since,
-					Seconds: int(dur.Seconds()),
-					Overdue: dur >= warnDur,
-				}
-				plan.Waiting = "draining"
+				engageDrain(item)
 				return plan
 			}
 
@@ -651,6 +665,15 @@ func (p *Planner) PlanTick(in TickInput) TickPlan {
 				continue
 			}
 			if reason, ok := canAdmitResources(in.Config.Slots.Big); !ok {
+				if (reason == "memory" || reason == "cpu") && activeCount > 0 {
+					// Check feasibility before engaging drain barrier to avoid livelock.
+					if infReason, ok := checkEmptyHostFeasible(in.Config.Slots.Big); !ok {
+						setWaiting(infReason)
+						continue
+					}
+					engageDrain(item)
+					return plan
+				}
 				setWaiting(reason)
 				if reason == "load" {
 					return plan
@@ -699,6 +722,19 @@ func (p *Planner) PlanTick(in TickInput) TickPlan {
 	}
 
 	return plan
+}
+
+func classPriority(c config.SlotClass) int {
+	switch c {
+	case config.SlotMega:
+		return 3
+	case config.SlotBig:
+		return 2
+	case config.SlotLittle:
+		return 1
+	default:
+		return 0
+	}
 }
 
 func matchLocalLabels(cfg config.Config, nodeLabelSet map[string]bool, labels []string) (config.SlotClass, bool) {
