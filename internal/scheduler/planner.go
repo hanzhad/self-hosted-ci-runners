@@ -590,6 +590,14 @@ func (p *Planner) PlanTick(in TickInput) TickPlan {
 
 			if activeCount > 0 {
 				// Check feasibility before engaging drain barrier to avoid livelock.
+				if in.Config.PoolMemoryMiB > 0 && in.Config.Slots.Mega.MemoryMiB > in.Config.PoolMemoryMiB {
+					setWaiting("memory")
+					continue
+				}
+				if in.Config.PoolCPUs > 0 && in.Config.Slots.Mega.CPUs > in.Config.PoolCPUs {
+					setWaiting("cpu")
+					continue
+				}
 				if memAvail != nil && (*memAvail+activeMemMiB-in.Config.Slots.Mega.MemoryMiB) < in.Config.MemoryFloorMiB {
 					setWaiting("memory")
 					continue
