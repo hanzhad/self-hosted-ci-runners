@@ -1160,3 +1160,38 @@ func TestVMProfilesMethodsLabelsAndValidation(t *testing.T) {
 		}
 	}
 }
+
+func TestPoolLimitsParseDefaultAndValidate(t *testing.T) {
+	def := DefaultConfig()
+	if def.PoolMemoryMiB != 0 || def.PoolCPUs != 0 {
+		t.Fatalf("DefaultConfig() pool limits = (%d, %d), want (0, 0)", def.PoolMemoryMiB, def.PoolCPUs)
+	}
+
+	omitted, err := Parse([]byte("host_tag: devbox\n"))
+	if err != nil {
+		t.Fatalf("Parse(omitted) error = %v", err)
+	}
+	if omitted.PoolMemoryMiB != 0 || omitted.PoolCPUs != 0 {
+		t.Fatalf("omitted pool limits = (%d, %d), want (0, 0)", omitted.PoolMemoryMiB, omitted.PoolCPUs)
+	}
+
+	parsed, err := Parse([]byte("pool_memory_mib: 16384\npool_cpus: 8\n"))
+	if err != nil {
+		t.Fatalf("Parse(pool limits) error = %v", err)
+	}
+	if parsed.PoolMemoryMiB != 16384 || parsed.PoolCPUs != 8 {
+		t.Fatalf("parsed pool limits = (%d, %d), want (16384, 8)", parsed.PoolMemoryMiB, parsed.PoolCPUs)
+	}
+
+	negMem := DefaultConfig()
+	negMem.PoolMemoryMiB = -1
+	if err := negMem.Validate(); err == nil {
+		t.Fatal("Validate(PoolMemoryMiB=-1) = nil, want error")
+	}
+
+	negCPU := DefaultConfig()
+	negCPU.PoolCPUs = -2
+	if err := negCPU.Validate(); err == nil {
+		t.Fatal("Validate(PoolCPUs=-2) = nil, want error")
+	}
+}
