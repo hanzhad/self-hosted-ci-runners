@@ -18,6 +18,7 @@ import (
 	"github.com/hanzhad/self-hosted-ci-runners/internal/config"
 	"github.com/hanzhad/self-hosted-ci-runners/internal/forge"
 	"github.com/hanzhad/self-hosted-ci-runners/internal/network"
+	"github.com/hanzhad/self-hosted-ci-runners/internal/profiles"
 	"github.com/hanzhad/self-hosted-ci-runners/internal/scheduler"
 	"github.com/hanzhad/self-hosted-ci-runners/internal/vm"
 )
@@ -153,6 +154,31 @@ func WithConfigReload(path string) Option {
 	}
 }
 
+// WithProfileStore overrides the job profile store used to record completed pod metrics.
+func WithProfileStore(store *profiles.Store) Option {
+	return func(d *Daemon) {
+		if store != nil {
+			d.profileStore = store
+		}
+	}
+}
+
+// WithPodMemoryPeakReader overrides the best-effort pod peak memory reader (in MiB).
+func WithPodMemoryPeakReader(fn func(ctx context.Context, podName string) (int, bool)) Option {
+	return func(d *Daemon) {
+		if fn != nil {
+			d.readPodMemoryPeak = fn
+		}
+	}
+}
+
+type trackedPodMeta struct {
+	repo        string
+	jobName     string
+	workflowSHA string
+	startedAt   time.Time
+}
+
 // Daemon coordinates forge polling, pure scheduling, container lifecycle,
 // pause persistence, and StatusSnapshot publication.
 type Daemon struct {
@@ -178,6 +204,10 @@ type Daemon struct {
 	lastHostCachePrune     time.Time
 	prevActivePods         map[string]bool
 	directEgressCheck      func(context.Context) error
+	profileStore           *profiles.Store
+	readPodMemoryPeak      func(ctx context.Context, podName string) (int, bool)
+	trackedPods            map[string]trackedPodMeta
+	reapedPodNames         map[string]bool
 
 	configPath          string
 	lastConfigHash      [32]byte
@@ -228,12 +258,22 @@ func NewDaemon(
 		directEgressCheck: func(ctx context.Context) error {
 			return CheckDirectEgressReady(ctx, defaultCommandRunner)
 		},
+		readPodMemoryPeak: readContainerMemoryPeakMiB,
+		trackedPods:       make(map[string]trackedPodMeta),
+		reapedPodNames:    make(map[string]bool),
 	}
 	for _, opt := range opts {
 		opt(d)
 	}
 	if d.sysinfo == nil {
 		d.sysinfo = NewSysInfoReader(cfg, d.logf)
+	}
+	if d.profileStore == nil && strings.TrimSpace(cfg.Paths.StateDir) != "" {
+		store := profiles.NewStore(filepath.Join(cfg.Paths.StateDir, "job-profiles.json"), profiles.DefaultMaxSamples)
+		if loadErr := store.Load(); loadErr != nil {
+			d.logf("job profile store load warning: %v", loadErr)
+		}
+		d.profileStore = store
 	}
 	if d.configPath != "" {
 		if data, readErr := os.ReadFile(d.configPath); readErr == nil {
@@ -436,6 +476,8 @@ func (d *Daemon) RunOnce(ctx context.Context) (time.Duration, error) {
 		return d.NextPollInterval(0, 0, now), err
 	}
 
+	d.recordCompletedPodProfiles(ctx, activePods, now)
+
 	if cleanErr := d.docker.CleanupExitedPods(ctx); cleanErr != nil {
 		d.logf("docker cleanup exited pods warning: %v", cleanErr)
 	}
@@ -450,6 +492,8 @@ func (d *Daemon) RunOnce(ctx context.Context) (time.Duration, error) {
 	repoSnapshots := make(map[string]scheduler.RepoSnapshot, len(cfg.Repos))
 	repoStatuses := make([]RepoStatus, 0, len(cfg.Repos))
 	runMeta := make(map[int64]forge.WorkflowRun)
+	jobNameByID := make(map[int64]string)
+	jobSHAByID := make(map[int64]string)
 
 	for _, repo := range cfg.Repos {
 		if err := d.forge.CheckPrivate(ctx, repo); err != nil {
@@ -476,6 +520,10 @@ func (d *Daemon) RunOnce(ctx context.Context) (time.Duration, error) {
 				d.logf("%s: list jobs for run %d failed: %v", repo, run.ID, jErr)
 				jobsOK = false
 				break
+			}
+			for _, job := range jobs {
+				jobNameByID[job.ID] = job.Name
+				jobSHAByID[job.ID] = run.HeadSHA
 			}
 			repoJobs = append(repoJobs, jobs...)
 		}
@@ -560,6 +608,14 @@ func (d *Daemon) RunOnce(ctx context.Context) (time.Duration, error) {
 			d.planner.ClearIssued(reap.JobID)
 		}
 		reapedPods[reap.PodName] = true
+	}
+	if len(reapedPods) > 0 {
+		if d.reapedPodNames == nil {
+			d.reapedPodNames = make(map[string]bool, len(reapedPods))
+		}
+		for podName := range reapedPods {
+			d.reapedPodNames[podName] = true
+		}
 	}
 
 	isVM := d.runtimeProfile.IsVM()
@@ -683,6 +739,16 @@ func (d *Daemon) RunOnce(ctx context.Context) (time.Duration, error) {
 		}
 
 		spawnedJobIDs[sp.JobID] = true
+		if d.trackedPods == nil {
+			d.trackedPods = make(map[string]trackedPodMeta)
+		}
+		d.trackedPods[sp.RunnerName] = trackedPodMeta{
+			repo:        sp.Repo,
+			jobName:     jobNameByID[sp.JobID],
+			workflowSHA: jobSHAByID[sp.JobID],
+			startedAt:   now,
+		}
+		delete(d.reapedPodNames, sp.RunnerName)
 		spawnedPods = append(spawnedPods, scheduler.PodState{
 			Name:       sp.RunnerName,
 			Repo:       sp.Repo,
@@ -1109,4 +1175,52 @@ func configuredOwners(repos []string) []string {
 		}
 	}
 	return owners
+}
+
+func (d *Daemon) recordCompletedPodProfiles(ctx context.Context, activePods []scheduler.PodState, now time.Time) {
+	if len(d.trackedPods) == 0 && len(d.reapedPodNames) == 0 {
+		return
+	}
+	listed := make(map[string]bool, len(activePods))
+	for _, pod := range activePods {
+		if key := podTrackingKey(pod); key != "" {
+			listed[key] = true
+		}
+	}
+	recordedAny := false
+	for podKey, meta := range d.trackedPods {
+		if listed[podKey] {
+			continue
+		}
+		delete(d.trackedPods, podKey)
+		if d.reapedPodNames[podKey] {
+			delete(d.reapedPodNames, podKey)
+			continue
+		}
+		if d.profileStore == nil {
+			continue
+		}
+		peakMiB := 0
+		if d.readPodMemoryPeak != nil {
+			if mib, ok := d.readPodMemoryPeak(ctx, podKey); ok && mib > 0 {
+				peakMiB = mib
+			}
+		}
+		duration := now.Sub(meta.startedAt)
+		if duration <= 0 {
+			continue
+		}
+		d.profileStore.Record(meta.repo, meta.jobName, meta.workflowSHA, peakMiB, duration, now)
+		recordedAny = true
+	}
+	for podKey := range d.reapedPodNames {
+		if !listed[podKey] {
+			delete(d.reapedPodNames, podKey)
+		}
+	}
+	if recordedAny && d.profileStore != nil {
+		if saveErr := d.profileStore.Save(); saveErr != nil {
+			d.logf("job profile store save warning: %v", saveErr)
+		}
+	}
 }

@@ -41,6 +41,7 @@ type WorkflowRun struct {
 	Attempt      int       `json:"attempt"`
 	Name         string    `json:"name"`
 	HeadBranch   string    `json:"head_branch"`
+	HeadSHA      string    `json:"head_sha"`
 	Status       string    `json:"status"`
 	CreatedAt    time.Time `json:"created_at"`
 	RunStartedAt time.Time `json:"run_started_at"`

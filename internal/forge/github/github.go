@@ -1097,6 +1097,7 @@ type wireWorkflowRun struct {
 	Attempt      int        `json:"attempt"`
 	Name         string     `json:"name"`
 	HeadBranch   string     `json:"head_branch"`
+	HeadSHA      string     `json:"head_sha"`
 	Status       string     `json:"status"`
 	CreatedAt    time.Time  `json:"created_at"`
 	RunStartedAt *time.Time `json:"run_started_at"`
@@ -1116,6 +1117,7 @@ func (w wireWorkflowRun) toDomain() forge.WorkflowRun {
 		Attempt:      attempt,
 		Name:         w.Name,
 		HeadBranch:   w.HeadBranch,
+		HeadSHA:      w.HeadSHA,
 		Status:       w.Status,
 		CreatedAt:    w.CreatedAt,
 		RunStartedAt: started,
