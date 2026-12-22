@@ -569,3 +569,201 @@ func TestEnsureSymlinkLstatErrorDoesNotRemoveExistingPath(t *testing.T) {
 		t.Fatalf("must not remove or symlink when Lstat fails with non-ErrNotExist (removed=%v symlinked=%v)", removed, symlinked)
 	}
 }
+
+func TestMaterializeUpperLayerFileReplacesInodeAndPreservesContentAndMode(t *testing.T) {
+	tmp := t.TempDir()
+	path := filepath.Join(tmp, "extended_states")
+	const wantContent = "Package: foo\nAuto-Installed: 1\n"
+	const wantMode = os.FileMode(0o640)
+
+	if err := os.WriteFile(path, []byte(wantContent), wantMode); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path, wantMode); err != nil {
+		t.Fatal(err)
+	}
+
+	// Hold an open read-only fd so the filesystem cannot reuse the old inode.
+	oldFD, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = oldFD.Close() })
+
+	oldInfo, err := os.Lstat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldStat, ok := oldInfo.Sys().(*syscall.Stat_t)
+	if !ok {
+		t.Fatalf("expected *syscall.Stat_t, got %T", oldInfo.Sys())
+	}
+
+	if err := materializeUpperLayerFile(path); err != nil {
+		t.Fatalf("materializeUpperLayerFile(%q) error = %v", path, err)
+	}
+
+	gotBytes, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("ReadFile(%q) error = %v", path, err)
+	}
+	if string(gotBytes) != wantContent {
+		t.Fatalf("content = %q, want %q", string(gotBytes), wantContent)
+	}
+
+	newInfo, err := os.Lstat(path)
+	if err != nil {
+		t.Fatalf("Lstat(%q) error = %v", path, err)
+	}
+	if gotMode := newInfo.Mode().Perm(); gotMode != wantMode {
+		t.Fatalf("mode = %#o, want %#o", gotMode, wantMode)
+	}
+	newStat, ok := newInfo.Sys().(*syscall.Stat_t)
+	if !ok {
+		t.Fatalf("expected *syscall.Stat_t, got %T", newInfo.Sys())
+	}
+	if newStat.Ino == oldStat.Ino {
+		t.Fatalf("expected inode to change after materialization, got %d", newStat.Ino)
+	}
+}
+
+func TestMaterializeUpperLayerFileToleratesMissingAndSkipsNonRegular(t *testing.T) {
+	t.Run("missing-path", func(t *testing.T) {
+		missing := filepath.Join(t.TempDir(), "does-not-exist")
+		if err := materializeUpperLayerFile(missing); err != nil {
+			t.Fatalf("expected missing path to return nil, got %v", err)
+		}
+		if _, err := os.Lstat(missing); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected missing path to stay absent, got err=%v", err)
+		}
+	})
+
+	t.Run("directory", func(t *testing.T) {
+		dir := filepath.Join(t.TempDir(), "dir")
+		if err := os.Mkdir(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		oldInfo, err := os.Lstat(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		oldStat := oldInfo.Sys().(*syscall.Stat_t)
+
+		if err := materializeUpperLayerFile(dir); err != nil {
+			t.Fatalf("expected directory to return nil, got %v", err)
+		}
+
+		newInfo, err := os.Lstat(dir)
+		if err != nil {
+			t.Fatalf("Lstat(%q) error = %v", dir, err)
+		}
+		if !newInfo.IsDir() {
+			t.Fatalf("expected %q to remain a directory", dir)
+		}
+		if newStat := newInfo.Sys().(*syscall.Stat_t); newStat.Ino != oldStat.Ino {
+			t.Fatalf("expected directory inode to stay %d, got %d", oldStat.Ino, newStat.Ino)
+		}
+	})
+
+	t.Run("symlink", func(t *testing.T) {
+		tmp := t.TempDir()
+		target := filepath.Join(tmp, "target")
+		if err := os.WriteFile(target, []byte("target-data"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		link := filepath.Join(tmp, "link")
+		if err := os.Symlink(target, link); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := materializeUpperLayerFile(link); err != nil {
+			t.Fatalf("expected symlink to return nil, got %v", err)
+		}
+
+		info, err := os.Lstat(link)
+		if err != nil {
+			t.Fatalf("Lstat(%q) error = %v", link, err)
+		}
+		if info.Mode()&os.ModeSymlink == 0 {
+			t.Fatalf("expected %q to remain a symlink, mode=%v", link, info.Mode())
+		}
+		gotTarget, err := os.Readlink(link)
+		if err != nil {
+			t.Fatalf("Readlink(%q) error = %v", link, err)
+		}
+		if gotTarget != target {
+			t.Fatalf("Readlink(%q) = %q, want %q", link, gotTarget, target)
+		}
+	})
+}
+
+func TestPrepareKataFSWithPathsMaterializesAndPropagatesErrors(t *testing.T) {
+	t.Run("materializes-after-remounts", func(t *testing.T) {
+		tmp := t.TempDir()
+		path := filepath.Join(tmp, "extended_states")
+		if err := os.WriteFile(path, []byte("Package: bar\nAuto-Installed: 0\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		oldFD, err := os.Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = oldFD.Close() })
+
+		oldInfo, err := os.Lstat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		oldIno := oldInfo.Sys().(*syscall.Stat_t).Ino
+
+		var remounts []string
+		err = prepareKataFSWithPaths(
+			func(string, int) error { return nil },
+			func(_, target, _ string, _ uintptr, _ string) error {
+				remounts = append(remounts, target)
+				info, serr := os.Lstat(path)
+				if serr != nil {
+					t.Fatalf("Lstat(%q) during remount %q error = %v", path, target, serr)
+				}
+				if gotIno := info.Sys().(*syscall.Stat_t).Ino; gotIno != oldIno {
+					t.Fatalf("file materialized before remount %q completed (old=%d, got=%d)", target, oldIno, gotIno)
+				}
+				return nil
+			},
+			[]string{path},
+		)
+		if err != nil {
+			t.Fatalf("prepareKataFSWithPaths() error = %v", err)
+		}
+		if len(remounts) != 2 || remounts[0] != "/sys" || remounts[1] != "/sys/fs/cgroup" {
+			t.Fatalf("unexpected remount order: %v", remounts)
+		}
+
+		newInfo, err := os.Lstat(path)
+		if err != nil {
+			t.Fatalf("Lstat(%q) after prepareKataFSWithPaths error = %v", path, err)
+		}
+		if newIno := newInfo.Sys().(*syscall.Stat_t).Ino; newIno == oldIno {
+			t.Fatalf("expected file inode to change after prepareKataFSWithPaths, stayed %d", oldIno)
+		}
+	})
+
+	t.Run("propagates-materialization-error", func(t *testing.T) {
+		tmp := t.TempDir()
+		notADir := filepath.Join(tmp, "not-a-dir")
+		if err := os.WriteFile(notADir, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		badPath := filepath.Join(notADir, "extended_states")
+
+		err := prepareKataFSWithPaths(
+			func(string, int) error { return nil },
+			func(_, _, _ string, _ uintptr, _ string) error { return nil },
+			[]string{badPath},
+		)
+		if err == nil {
+			t.Fatalf("expected prepareKataFSWithPaths to return error when materialization fails")
+		}
+	})
+}
