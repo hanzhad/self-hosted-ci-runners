@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
+	"math"
 	"slices"
 	"sort"
 	"strings"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/hanzhad/self-hosted-ci-runners/internal/config"
 	"github.com/hanzhad/self-hosted-ci-runners/internal/forge"
+	"github.com/hanzhad/self-hosted-ci-runners/internal/profiles"
 )
 
 // ReapReason identifies why an active runner pod is scheduled for termination.
@@ -22,7 +24,15 @@ const (
 
 	maxRunnerNameLen = 64
 	uuid8Len         = 8
+
+	DefaultProfileMemoryHeadroom = 1.25
+	DefaultProfileMinMemoryMiB   = 512
 )
+
+// ProfileLookup provides read access to per-job p95 resource and duration profiles.
+type ProfileLookup interface {
+	Lookup(repo, jobName, workflowSHA string) (profiles.Summary, bool)
+}
 
 // IssuedEntry tracks a job for which a runner spawn was already initiated.
 type IssuedEntry struct {
@@ -85,8 +95,10 @@ type PodState struct {
 	Name       string
 	Repo       string
 	RunnerName string
-	JobID      int64
-	SlotClass  config.SlotClass
+	JobID       int64
+	JobName     string
+	WorkflowSHA string
+	SlotClass   config.SlotClass
 	JobClass   config.SlotClass
 	CreatedAt  time.Time
 }
@@ -107,6 +119,8 @@ type TickInput struct {
 	MemoryAvailMB *int
 	LoadAvg1m     *float64
 	ActivePods    []PodState
+	Profiles      ProfileLookup
+	RunHeadSHAs   map[int64]string
 	RepoSnapshots map[string]RepoSnapshot
 }
 
@@ -607,6 +621,34 @@ func (p *Planner) PlanTick(in TickInput) TickPlan {
 		plan.CommittedCPUs = activeCPUs
 	}
 
+	backfillWindowSec := maxActiveRemainingSeconds(in)
+	effectiveSlotSpec := func(item EligibleJob, baseSpec config.SlotSpec) config.SlotSpec {
+		if in.Profiles == nil || item.Job.Name == "" {
+			return baseSpec
+		}
+		summary, ok := in.Profiles.Lookup(item.Repo, item.Job.Name, in.RunHeadSHAs[item.Job.RunID])
+		if !ok || summary.P95MemoryMiB <= 0 {
+			return baseSpec
+		}
+		headroom := in.Config.ProfileMemoryHeadroom
+		if headroom <= 1.0 {
+			headroom = DefaultProfileMemoryHeadroom
+		}
+		minMiB := in.Config.ProfileMinMemoryMiB
+		if minMiB <= 0 {
+			minMiB = DefaultProfileMinMemoryMiB
+		}
+		est := int(math.Ceil(float64(summary.P95MemoryMiB) * headroom))
+		if est < minMiB {
+			est = minMiB
+		}
+		if baseSpec.MemoryMiB > 0 && est > baseSpec.MemoryMiB {
+			est = baseSpec.MemoryMiB
+		}
+		baseSpec.MemoryMiB = est
+		return baseSpec
+	}
+
 	for _, item := range plan.EligibleQueue {
 		if _, alreadyIssued := p.State.Issued[item.Job.ID]; alreadyIssued {
 			continue
@@ -625,6 +667,9 @@ func (p *Planner) PlanTick(in TickInput) TickPlan {
 
 		switch item.Class {
 		case config.SlotMega:
+			if plan.Draining != nil {
+				continue
+			}
 			if in.Config.Slots.Mega.Count < 1 || plan.SlotUsage[config.SlotMega] >= in.Config.Slots.Mega.Count {
 				setWaiting("slots")
 				continue
@@ -637,7 +682,7 @@ func (p *Planner) PlanTick(in TickInput) TickPlan {
 					continue
 				}
 				engageDrain(item)
-				return plan
+				continue
 			}
 
 			if isTart && activeCount >= config.MaxTartConcurrentVMs {
@@ -656,6 +701,9 @@ func (p *Planner) PlanTick(in TickInput) TickPlan {
 			admitSpawn(item, config.SlotMega, config.SlotMega, in.Config.Slots.Mega)
 
 		case config.SlotBig:
+			if plan.Draining != nil {
+				continue
+			}
 			if plan.SlotUsage[config.SlotBig] >= in.Config.Slots.Big.Count {
 				setWaiting("slots")
 				continue
@@ -672,7 +720,7 @@ func (p *Planner) PlanTick(in TickInput) TickPlan {
 						continue
 					}
 					engageDrain(item)
-					return plan
+					continue
 				}
 				setWaiting(reason)
 				if reason == "load" {
@@ -683,33 +731,48 @@ func (p *Planner) PlanTick(in TickInput) TickPlan {
 			admitSpawn(item, config.SlotBig, config.SlotBig, in.Config.Slots.Big)
 
 		case config.SlotLittle:
+			effectiveSpec := effectiveSlotSpec(item, in.Config.Slots.Little)
+			if plan.Draining != nil {
+				if isTart && activeCount >= config.MaxTartConcurrentVMs {
+					continue
+				}
+				if in.Profiles != nil && backfillWindowSec > 0 && in.Config.Slots.Little.Count > 0 && plan.SlotUsage[config.SlotLittle] < in.Config.Slots.Little.Count {
+					summary, ok := in.Profiles.Lookup(item.Repo, item.Job.Name, in.RunHeadSHAs[item.Job.RunID])
+					if ok && summary.P95DurationSeconds > 0 && summary.P95DurationSeconds <= backfillWindowSec {
+						if _, ok := canAdmitResources(effectiveSpec); ok {
+							admitSpawn(item, config.SlotLittle, config.SlotLittle, effectiveSpec)
+						}
+					}
+				}
+				continue
+			}
 			if isTart && activeCount >= config.MaxTartConcurrentVMs {
 				setWaiting("slots")
 				continue
 			}
 			if in.Config.Slots.Little.Count > 0 && plan.SlotUsage[config.SlotLittle] < in.Config.Slots.Little.Count {
-				if reason, ok := canAdmitResources(in.Config.Slots.Little); !ok {
+				if reason, ok := canAdmitResources(effectiveSpec); !ok {
 					setWaiting(reason)
 					if reason == "load" {
 						return plan
 					}
 					continue
 				}
-				admitSpawn(item, config.SlotLittle, config.SlotLittle, in.Config.Slots.Little)
+				admitSpawn(item, config.SlotLittle, config.SlotLittle, effectiveSpec)
 				continue
 			}
 
 			// Consider big stealing little.
 			if plan.SlotUsage[config.SlotBig] < in.Config.Slots.Big.Count {
 				if in.Config.Slots.Little.Count == 0 || in.Now.Sub(item.Anchor) >= stealAfter {
-					if reason, ok := canAdmitResources(in.Config.Slots.Little); !ok {
+					if reason, ok := canAdmitResources(effectiveSpec); !ok {
 						setWaiting(reason)
 						if reason == "load" {
 							return plan
 						}
 						continue
 					}
-					admitSpawn(item, config.SlotBig, config.SlotLittle, in.Config.Slots.Little)
+					admitSpawn(item, config.SlotBig, config.SlotLittle, effectiveSpec)
 					continue
 				}
 			}
@@ -722,6 +785,28 @@ func (p *Planner) PlanTick(in TickInput) TickPlan {
 	}
 
 	return plan
+}
+
+func maxActiveRemainingSeconds(in TickInput) int {
+	if in.Profiles == nil {
+		return 0
+	}
+	maxRemaining := 0
+	for _, pod := range in.ActivePods {
+		if pod.Repo == "" || pod.JobName == "" {
+			continue
+		}
+		summary, ok := in.Profiles.Lookup(pod.Repo, pod.JobName, pod.WorkflowSHA)
+		if !ok || summary.P95DurationSeconds <= 0 {
+			continue
+		}
+		elapsed := max(0, int(in.Now.Sub(pod.CreatedAt).Seconds()))
+		remaining := summary.P95DurationSeconds - elapsed
+		if remaining > maxRemaining {
+			maxRemaining = remaining
+		}
+	}
+	return maxRemaining
 }
 
 func classPriority(c config.SlotClass) int {

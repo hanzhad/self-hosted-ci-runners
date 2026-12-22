@@ -554,13 +554,30 @@ func (d *Daemon) RunOnce(ctx context.Context) (time.Duration, error) {
 
 	paused = d.Paused()
 
+	runHeadSHAs := make(map[int64]string, len(runMeta))
+	for runID, run := range runMeta {
+		runHeadSHAs[runID] = run.HeadSHA
+	}
+	plannerPods := make([]scheduler.PodState, len(activePods))
+	copy(plannerPods, activePods)
+	d.mu.Lock()
+	for i := range plannerPods {
+		if meta, ok := d.trackedPods[podTrackingKey(plannerPods[i])]; ok {
+			plannerPods[i].JobName = meta.jobName
+			plannerPods[i].WorkflowSHA = meta.workflowSHA
+		}
+	}
+	d.mu.Unlock()
+
 	plan := d.planner.PlanTick(scheduler.TickInput{
 		Now:           now,
 		Config:        tickCfg,
 		Paused:        paused,
 		MemoryAvailMB: metrics.MemoryAvailMB,
 		LoadAvg1m:     metrics.LoadAvg1m,
-		ActivePods:    activePods,
+		ActivePods:    plannerPods,
+		Profiles:      d.profileStore,
+		RunHeadSHAs:   runHeadSHAs,
 		RepoSnapshots: repoSnapshots,
 	})
 
@@ -1080,6 +1097,8 @@ func mergeReloadedConfig(base, reloaded config.Config) config.Config {
 	out.Repos = slices.Clone(reloaded.Repos)
 	out.Slots = reloaded.Slots
 	out.LabelAliases = maps.Clone(reloaded.LabelAliases)
+	out.ProfileMemoryHeadroom = reloaded.ProfileMemoryHeadroom
+	out.ProfileMinMemoryMiB = reloaded.ProfileMinMemoryMiB
 	out.MemoryFloorMiB = reloaded.MemoryFloorMiB
 	out.MaxLoadAvg = reloaded.MaxLoadAvg
 	out.PollIntervalSeconds = reloaded.PollIntervalSeconds
@@ -1120,6 +1139,8 @@ func runtimeConfigEqual(a, b config.Config) bool {
 		slices.Equal(a.Repos, b.Repos) &&
 		a.Slots == b.Slots &&
 		maps.Equal(a.LabelAliases, b.LabelAliases) &&
+		a.ProfileMemoryHeadroom == b.ProfileMemoryHeadroom &&
+		a.ProfileMinMemoryMiB == b.ProfileMinMemoryMiB &&
 		a.MemoryFloorMiB == b.MemoryFloorMiB &&
 		a.MaxLoadAvg == b.MaxLoadAvg &&
 		a.PollIntervalSeconds == b.PollIntervalSeconds &&

@@ -113,6 +113,8 @@ type Config struct {
 	LabelAliases            map[string]SlotClass  `yaml:"label_aliases"`
 	PoolMemoryMiB           int                   `yaml:"pool_memory_mib,omitempty"`
 	PoolCPUs                int                   `yaml:"pool_cpus,omitempty"`
+	ProfileMemoryHeadroom   float64               `yaml:"profile_memory_headroom,omitempty"`
+	ProfileMinMemoryMiB     int                   `yaml:"profile_min_memory_mib,omitempty"`
 	MemoryFloorMiB          int                   `yaml:"memory_floor_mib"`
 	MaxLoadAvg              float64               `yaml:"max_load_avg"`
 	PollIntervalSeconds     int                   `yaml:"poll_interval_seconds"`
@@ -618,6 +620,12 @@ func (c Config) Validate() error {
 	}
 	if c.PoolCPUs < 0 {
 		errs = append(errs, fmt.Errorf("pool_cpus must be >= 0 (got %d)", c.PoolCPUs))
+	}
+	if c.ProfileMemoryHeadroom < 0 {
+		errs = append(errs, fmt.Errorf("profile_memory_headroom must be >= 0 (got %v)", c.ProfileMemoryHeadroom))
+	}
+	if c.ProfileMinMemoryMiB < 0 {
+		errs = append(errs, fmt.Errorf("profile_min_memory_mib must be >= 0 (got %d)", c.ProfileMinMemoryMiB))
 	}
 	if c.MemoryFloorMiB < 0 {
 		errs = append(errs, fmt.Errorf("memory_floor_mib must be >= 0 (got %d)", c.MemoryFloorMiB))
