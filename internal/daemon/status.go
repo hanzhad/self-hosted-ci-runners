@@ -143,6 +143,9 @@ func buildSlotsStatus(cfg config.Config, used map[config.SlotClass]int) SlotsSta
 	}
 }
 
+// buildPoolStatus returns nil when both pool limits are zero.
+// Otherwise it reports committed memory and CPU usage across surviving active pods,
+// clamping negative inputs to zero.
 func buildPoolStatus(cfg config.Config, memUsedMiB, cpusUsed int) *PoolStatus {
 	if cfg.PoolMemoryMiB == 0 && cfg.PoolCPUs == 0 {
 		return nil
