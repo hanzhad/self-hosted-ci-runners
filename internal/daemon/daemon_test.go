@@ -18,6 +18,7 @@ import (
 	"github.com/hanzhad/self-hosted-ci-runners/internal/auth"
 	"github.com/hanzhad/self-hosted-ci-runners/internal/config"
 	"github.com/hanzhad/self-hosted-ci-runners/internal/forge"
+	"github.com/hanzhad/self-hosted-ci-runners/internal/profiles"
 	"github.com/hanzhad/self-hosted-ci-runners/internal/scheduler"
 )
 
@@ -2172,6 +2173,264 @@ func TestDaemonRunOnceSkipsListRunnersWhenIdle(t *testing.T) {
 		want := []string{"org/busy"}
 		if !slices.Equal(fg.listRunnersCalls, want) {
 			t.Fatalf("ListRunners calls = %v, want %v", fg.listRunnersCalls, want)
+		}
+	})
+}
+
+func TestJobProfileRecordingOnPodCompletion(t *testing.T) {
+	t0 := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+
+	t.Run("records peak memory and duration when spawned pod completes", func(t *testing.T) {
+		cfg := daemonTestConfig(t)
+		storePath := filepath.Join(t.TempDir(), "profiles.json")
+		store := profiles.NewStore(storePath, profiles.DefaultMaxSamples)
+
+		now := t0
+		fg := newFakeForge()
+		fg.runs["org/app"] = []forge.WorkflowRun{
+			{ID: 10, Name: "CI", HeadBranch: "main", HeadSHA: "sha-111", Status: "queued", CreatedAt: t0},
+		}
+		fg.jobs[10] = []forge.WorkflowJob{
+			{ID: 101, RunID: 10, Repo: "org/app", Name: "unit-tests", Status: "queued", Labels: []string{"self-hosted", "linux", "x64", "little"}, CreatedAt: t0},
+		}
+		dk := &fakeDocker{}
+
+		d, err := NewDaemon(
+			cfg, fg, dk, fakeTokens{owners: []auth.OwnerTokenMeta{{Owner: "org"}}},
+			WithClock(func() time.Time { return now }),
+			WithProfileStore(store),
+			WithPodMemoryPeakReader(func(_ context.Context, podName string) (int, bool) {
+				if len(dk.runCalls) > 0 && podName == dk.runCalls[0].Name {
+					return 640, true
+				}
+				return 0, false
+			}),
+		)
+		if err != nil {
+			t.Fatalf("NewDaemon() error = %v", err)
+		}
+
+		// Tick 1: spawn pod for job 101.
+		if _, err := d.RunOnce(context.Background()); err != nil {
+			t.Fatalf("tick 1 RunOnce() error = %v", err)
+		}
+		if len(dk.runCalls) != 1 {
+			t.Fatalf("runCalls = %d, want 1", len(dk.runCalls))
+		}
+		spawned := dk.runCalls[0]
+
+		// Tick 2: pod is active.
+		now = t0.Add(20 * time.Second)
+		fg.runs["org/app"] = nil
+		fg.jobs[10] = nil
+		dk.pods = []scheduler.PodState{
+			{
+				Name:       spawned.Name,
+				RunnerName: spawned.RunnerID,
+				Repo:       "org/app",
+				JobID:      101,
+				SlotClass:  config.SlotLittle,
+				JobClass:   config.SlotLittle,
+				CreatedAt:  t0,
+			},
+		}
+		fg.runners["org/app"] = []forge.Runner{
+			{ID: 500, Name: spawned.RunnerID, Status: "online", Busy: true},
+		}
+		if _, err := d.RunOnce(context.Background()); err != nil {
+			t.Fatalf("tick 2 RunOnce() error = %v", err)
+		}
+
+		// Tick 3: pod disappears (completed naturally without reaping).
+		now = t0.Add(45 * time.Second)
+		dk.pods = nil
+		fg.runners["org/app"] = nil
+		if _, err := d.RunOnce(context.Background()); err != nil {
+			t.Fatalf("tick 3 RunOnce() error = %v", err)
+		}
+
+		got, ok := store.Lookup("org/app", "unit-tests", "sha-111")
+		if !ok {
+			t.Fatalf("Lookup(org/app, unit-tests, sha-111) returned ok=false, want true")
+		}
+		if got.SampleCount != 1 {
+			t.Errorf("SampleCount = %d, want 1", got.SampleCount)
+		}
+		if got.P95MemoryMiB != 640 {
+			t.Errorf("P95MemoryMiB = %d, want 640", got.P95MemoryMiB)
+		}
+		if got.P95DurationSeconds != 45 {
+			t.Errorf("P95DurationSeconds = %d, want 45", got.P95DurationSeconds)
+		}
+
+		reloaded := profiles.NewStore(storePath, profiles.DefaultMaxSamples)
+		if err := reloaded.Load(); err != nil {
+			t.Fatalf("reloaded.Load() error = %v", err)
+		}
+		persisted, ok := reloaded.Lookup("org/app", "unit-tests", "sha-111")
+		if !ok || persisted.SampleCount != 1 {
+			t.Fatalf("persisted Lookup = (%+v, %v), want 1 sample saved on disk", persisted, ok)
+		}
+	})
+
+	t.Run("resets stored samples when workflow HeadSHA changes", func(t *testing.T) {
+		cfg := daemonTestConfig(t)
+		storePath := filepath.Join(t.TempDir(), "profiles.json")
+		store := profiles.NewStore(storePath, profiles.DefaultMaxSamples)
+
+		now := t0
+		fg := newFakeForge()
+		dk := &fakeDocker{}
+		peakMem := 1024
+
+		d, err := NewDaemon(
+			cfg, fg, dk, fakeTokens{owners: []auth.OwnerTokenMeta{{Owner: "org"}}},
+			WithClock(func() time.Time { return now }),
+			WithProfileStore(store),
+			WithPodMemoryPeakReader(func(_ context.Context, _ string) (int, bool) {
+				return peakMem, true
+			}),
+		)
+		if err != nil {
+			t.Fatalf("NewDaemon() error = %v", err)
+		}
+
+		// Run 1 with sha-old.
+		fg.runs["org/app"] = []forge.WorkflowRun{
+			{ID: 11, Name: "CI", HeadBranch: "main", HeadSHA: "sha-old", Status: "queued", CreatedAt: now},
+		}
+		fg.jobs[11] = []forge.WorkflowJob{
+			{ID: 201, RunID: 11, Repo: "org/app", Name: "build", Status: "queued", Labels: []string{"self-hosted", "linux", "x64", "little"}, CreatedAt: now},
+		}
+		if _, err := d.RunOnce(context.Background()); err != nil {
+			t.Fatalf("run 1 spawn error = %v", err)
+		}
+		now = now.Add(60 * time.Second)
+		fg.runs["org/app"] = nil
+		fg.jobs[11] = nil
+		dk.pods = nil
+		if _, err := d.RunOnce(context.Background()); err != nil {
+			t.Fatalf("run 1 complete error = %v", err)
+		}
+
+		if got, ok := store.Lookup("org/app", "build", "sha-old"); !ok || got.P95MemoryMiB != 1024 {
+			t.Fatalf("after run 1 Lookup(sha-old) = (%+v, %v), want 1024 MiB", got, ok)
+		}
+
+		// Run 2 with sha-new.
+		peakMem = 256
+		run2Start := now
+		fg.runs["org/app"] = []forge.WorkflowRun{
+			{ID: 12, Name: "CI", HeadBranch: "main", HeadSHA: "sha-new", Status: "queued", CreatedAt: run2Start},
+		}
+		fg.jobs[12] = []forge.WorkflowJob{
+			{ID: 202, RunID: 12, Repo: "org/app", Name: "build", Status: "queued", Labels: []string{"self-hosted", "linux", "x64", "little"}, CreatedAt: run2Start},
+		}
+		if _, err := d.RunOnce(context.Background()); err != nil {
+			t.Fatalf("run 2 spawn error = %v", err)
+		}
+		now = run2Start.Add(30 * time.Second)
+		fg.runs["org/app"] = nil
+		fg.jobs[12] = nil
+		dk.pods = nil
+		if _, err := d.RunOnce(context.Background()); err != nil {
+			t.Fatalf("run 2 complete error = %v", err)
+		}
+
+		if _, ok := store.Lookup("org/app", "build", "sha-old"); ok {
+			t.Fatalf("Lookup(sha-old) returned ok=true after HeadSHA changed, want false")
+		}
+		got, ok := store.Lookup("org/app", "build", "sha-new")
+		if !ok {
+			t.Fatalf("Lookup(sha-new) returned ok=false, want true")
+		}
+		if got.SampleCount != 1 {
+			t.Errorf("SampleCount = %d, want 1 after SHA reset", got.SampleCount)
+		}
+		if got.P95MemoryMiB != 256 {
+			t.Errorf("P95MemoryMiB = %d, want 256", got.P95MemoryMiB)
+		}
+		if got.P95DurationSeconds != 30 {
+			t.Errorf("P95DurationSeconds = %d, want 30", got.P95DurationSeconds)
+		}
+	})
+
+	t.Run("does not record sample when pod is reaped by cold_quiet", func(t *testing.T) {
+		cfg := daemonTestConfig(t)
+		cfg.BootGraceSeconds = 90
+		cfg.ColdQuietTicks = 2
+		store := profiles.NewStore(filepath.Join(t.TempDir(), "profiles.json"), profiles.DefaultMaxSamples)
+
+		now := t0
+		fg := newFakeForge()
+		fg.runs["org/app"] = []forge.WorkflowRun{
+			{ID: 13, Name: "CI", HeadBranch: "main", HeadSHA: "sha-reap", Status: "queued", CreatedAt: t0},
+		}
+		fg.jobs[13] = []forge.WorkflowJob{
+			{ID: 301, RunID: 13, Repo: "org/app", Name: "stuck-job", Status: "queued", Labels: []string{"self-hosted", "linux", "x64", "little"}, CreatedAt: t0},
+		}
+		dk := &fakeDocker{}
+
+		d, err := NewDaemon(
+			cfg, fg, dk, fakeTokens{owners: []auth.OwnerTokenMeta{{Owner: "org"}}},
+			WithClock(func() time.Time { return now }),
+			WithProfileStore(store),
+			WithPodMemoryPeakReader(func(_ context.Context, _ string) (int, bool) {
+				return 512, true
+			}),
+		)
+		if err != nil {
+			t.Fatalf("NewDaemon() error = %v", err)
+		}
+
+		// Spawn pod.
+		if _, err := d.RunOnce(context.Background()); err != nil {
+			t.Fatalf("spawn tick error = %v", err)
+		}
+		if len(dk.runCalls) != 1 {
+			t.Fatalf("runCalls = %d, want 1", len(dk.runCalls))
+		}
+		spawned := dk.runCalls[0]
+
+		// Keep pod present with no busy runner past BootGraceSeconds for ColdQuietTicks.
+		fg.runs["org/app"] = nil
+		fg.jobs[13] = nil
+		dk.pods = []scheduler.PodState{
+			{
+				Name:       spawned.Name,
+				RunnerName: spawned.RunnerID,
+				Repo:       "org/app",
+				JobID:      301,
+				SlotClass:  config.SlotLittle,
+				JobClass:   config.SlotLittle,
+				CreatedAt:  t0,
+			},
+		}
+		fg.runners["org/app"] = []forge.Runner{
+			{ID: 600, Name: spawned.RunnerID, Status: "online", Busy: false},
+		}
+
+		now = t0.Add(100 * time.Second)
+		if _, err := d.RunOnce(context.Background()); err != nil {
+			t.Fatalf("cold_quiet tick 1 error = %v", err)
+		}
+		now = t0.Add(110 * time.Second)
+		if _, err := d.RunOnce(context.Background()); err != nil {
+			t.Fatalf("cold_quiet tick 2 error = %v", err)
+		}
+		if !slices.Contains(dk.stopCalls, spawned.Name) {
+			t.Fatalf("stopCalls = %v, want pod %s reaped by cold_quiet", dk.stopCalls, spawned.Name)
+		}
+
+		// Subsequent tick after pod is gone must not record a profile sample.
+		now = t0.Add(120 * time.Second)
+		dk.pods = nil
+		fg.runners["org/app"] = nil
+		if _, err := d.RunOnce(context.Background()); err != nil {
+			t.Fatalf("post-reap tick error = %v", err)
+		}
+		if _, ok := store.Lookup("org/app", "stuck-job", "sha-reap"); ok {
+			t.Fatalf("Lookup(stuck-job) returned ok=true after cold_quiet reap, want false")
 		}
 	})
 }
