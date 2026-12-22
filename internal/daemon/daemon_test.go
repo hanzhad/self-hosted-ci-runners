@@ -2617,6 +2617,67 @@ func TestStatusSnapshotPoolTelemetry(t *testing.T) {
 		}
 	})
 
+	t.Run("excludes reaped pods from Pool", func(t *testing.T) {
+		cfg := daemonTestConfig(t)
+		cfg.BootGraceSeconds = 60
+		cfg.ColdQuietTicks = 1
+		cfg.PoolMemoryMiB = 16384
+		cfg.PoolCPUs = 8
+		now := t0.Add(120 * time.Second)
+
+		pod := scheduler.PodState{
+			Name:       "box-org-app-reap0001",
+			RunnerName: "box-org-app-reap0001",
+			Repo:       "org/app",
+			JobID:      77,
+			SlotClass:  config.SlotLittle,
+			JobClass:   config.SlotLittle,
+			CreatedAt:  t0,
+		}
+
+		fg := newFakeForge()
+		fg.runners["org/app"] = []forge.Runner{{ID: 777, Name: pod.RunnerName, Busy: false}}
+		fg.deleteResult = forge.Deleted
+		dk := &fakeDocker{pods: []scheduler.PodState{pod}}
+		planner := scheduler.NewPlanner()
+		planner.State.Issued[77] = scheduler.IssuedEntry{
+			RunnerName: pod.RunnerName,
+			IssuedAt:   t0,
+			Repo:       "org/app",
+		}
+
+		d, err := NewDaemon(cfg, fg, dk, fakeTokens{owners: []auth.OwnerTokenMeta{{Owner: "org"}}},
+			WithClock(func() time.Time { return now }),
+			WithPlanner(planner),
+		)
+		if err != nil {
+			t.Fatalf("NewDaemon() error = %v", err)
+		}
+
+		if _, err := d.RunOnce(context.Background()); err != nil {
+			t.Fatalf("RunOnce() error = %v", err)
+		}
+		if len(dk.stopCalls) != 1 {
+			t.Fatalf("expected cold_quiet StopPod call, got %d", len(dk.stopCalls))
+		}
+		snap := d.Snapshot()
+		if len(snap.Pods) != 0 {
+			t.Fatalf("len(snap.Pods) = %d, want 0 after reap", len(snap.Pods))
+		}
+		if snap.Pool == nil {
+			t.Fatal("StatusSnapshot.Pool = nil, want non-nil when pool limits are set")
+		}
+		want := PoolStatus{
+			MemoryUsedMiB:  0,
+			MemoryLimitMiB: 16384,
+			CPUsUsed:       0,
+			CPUsLimit:      8,
+		}
+		if *snap.Pool != want {
+			t.Fatalf("StatusSnapshot.Pool = %+v, want %+v", *snap.Pool, want)
+		}
+	})
+
 	t.Run("Clone deep-copies Pool", func(t *testing.T) {
 		orig := StatusSnapshot{
 			Pool: &PoolStatus{
