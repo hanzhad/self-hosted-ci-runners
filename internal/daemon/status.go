@@ -30,6 +30,14 @@ type SlotsStatus struct {
 	Mega   SlotStatus `json:"mega"`
 }
 
+// PoolStatus describes aggregate host memory and CPU usage against configured pool limits.
+type PoolStatus struct {
+	MemoryUsedMiB  int `json:"memory_used_mib"`
+	MemoryLimitMiB int `json:"memory_limit_mib"`
+	CPUsUsed       int `json:"cpus_used"`
+	CPUsLimit      int `json:"cpus_limit"`
+}
+
 // PodStatus describes one active runner container in StatusSnapshot.
 type PodStatus struct {
 	Name           string           `json:"name"`
@@ -70,6 +78,7 @@ type StatusSnapshot struct {
 	Version           string                          `json:"version"`
 	OwnerTokens       []auth.OwnerTokenMeta           `json:"owner_tokens"`
 	Slots             SlotsStatus                     `json:"slots"`
+	Pool              *PoolStatus                     `json:"pool,omitempty"`
 	Pods              []PodStatus                     `json:"pods"`
 	Queue             []QueueItemStatus               `json:"queue"`
 	NonLocalQueued    int                             `json:"non_local_queued"`
@@ -95,6 +104,7 @@ func newEmptyStatusSnapshot(cfg config.Config, now time.Time, paused bool, versi
 		Version:        version,
 		OwnerTokens:    make([]auth.OwnerTokenMeta, 0),
 		Slots:          buildSlotsStatus(cfg, nil),
+		Pool:           buildPoolStatus(cfg, 0, 0),
 		Pods:           make([]PodStatus, 0),
 		Queue:          make([]QueueItemStatus, 0),
 		NonLocalQueued: 0,
@@ -130,6 +140,27 @@ func buildSlotsStatus(cfg config.Config, used map[config.SlotClass]int) SlotsSta
 			MemoryMiB:      cfg.Slots.Mega.MemoryMiB,
 			MaxBusySeconds: int(cfg.MaxBusyFor(config.SlotMega).Seconds()),
 		},
+	}
+}
+
+// buildPoolStatus returns nil when both pool limits are zero.
+// Otherwise it reports committed memory and CPU usage across surviving active pods,
+// clamping negative inputs to zero.
+func buildPoolStatus(cfg config.Config, memUsedMiB, cpusUsed int) *PoolStatus {
+	if cfg.PoolMemoryMiB == 0 && cfg.PoolCPUs == 0 {
+		return nil
+	}
+	if memUsedMiB < 0 {
+		memUsedMiB = 0
+	}
+	if cpusUsed < 0 {
+		cpusUsed = 0
+	}
+	return &PoolStatus{
+		MemoryUsedMiB:  memUsedMiB,
+		MemoryLimitMiB: cfg.PoolMemoryMiB,
+		CPUsUsed:       cpusUsed,
+		CPUsLimit:      cfg.PoolCPUs,
 	}
 }
 
@@ -182,6 +213,10 @@ func (s StatusSnapshot) Clone() StatusSnapshot {
 		out.RateLimit[key] = cloned
 	}
 
+	if s.Pool != nil {
+		p := *s.Pool
+		out.Pool = &p
+	}
 	if s.Draining != nil {
 		d := *s.Draining
 		out.Draining = &d

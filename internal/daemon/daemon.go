@@ -459,6 +459,7 @@ func (d *Daemon) RunOnce(ctx context.Context) (time.Duration, error) {
 			Version:           d.version,
 			OwnerTokens:       ownerTokens,
 			Slots:             buildSlotsStatus(tickCfg, nil),
+			Pool:              buildPoolStatus(tickCfg, 0, 0),
 			Pods:              make([]PodStatus, 0),
 			Queue:             make([]QueueItemStatus, 0),
 			NonLocalQueued:    0,
@@ -836,9 +837,15 @@ func (d *Daemon) RunOnce(ctx context.Context) (time.Duration, error) {
 	}
 
 	usedSlots := make(map[config.SlotClass]int, 3)
+	poolMemUsed := 0
+	poolCPUsUsed := 0
 	podStatuses := make([]PodStatus, 0, len(finalPods))
 	for _, pod := range finalPods {
 		usedSlots[pod.SlotClass]++
+		if spec, ok := tickCfg.SlotSpecFor(pod.SlotClass); ok {
+			poolMemUsed += spec.MemoryMiB
+			poolCPUsUsed += spec.CPUs
+		}
 		jobClass := pod.JobClass
 		if jobClass == "" {
 			jobClass = pod.SlotClass
@@ -907,6 +914,7 @@ func (d *Daemon) RunOnce(ctx context.Context) (time.Duration, error) {
 		Version:           d.version,
 		OwnerTokens:       ownerTokens,
 		Slots:             buildSlotsStatus(tickCfg, usedSlots),
+		Pool:              buildPoolStatus(tickCfg, poolMemUsed, poolCPUsUsed),
 		Pods:              podStatuses,
 		Queue:             queueStatuses,
 		NonLocalQueued:    plan.NonLocalQueued,

@@ -773,6 +773,11 @@ func printHumanStatus(w io.Writer, snap daemon.StatusSnapshot) {
 		snap.Slots.Little.Used, snap.Slots.Little.Count,
 		snap.Slots.Big.Used, snap.Slots.Big.Count,
 		snap.Slots.Mega.Used, snap.Slots.Mega.Count)
+	if snap.Pool != nil {
+		_, _ = fmt.Fprintf(w, "pool: mem=%d/%dMiB cpu=%d/%d\n",
+			snap.Pool.MemoryUsedMiB, snap.Pool.MemoryLimitMiB,
+			snap.Pool.CPUsUsed, snap.Pool.CPUsLimit)
+	}
 	_, _ = fmt.Fprintf(w, "pods=%d queue=%d non_local_queued=%d repos=%d\n",
 		len(snap.Pods), len(snap.Queue), snap.NonLocalQueued, len(snap.Repos))
 	_, _ = fmt.Fprintf(w, "cache_bytes=%d cache_max_bytes=%d\n",
