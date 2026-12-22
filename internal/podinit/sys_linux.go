@@ -104,8 +104,12 @@ func materializeUpperLayerFile(path string) error {
 	if err := os.Remove(path); err != nil {
 		return fmt.Errorf("remove %s: %w", path, err)
 	}
-	if err := os.WriteFile(path, data, info.Mode().Perm()); err != nil {
+	mode := info.Mode().Perm()
+	if err := os.WriteFile(path, data, mode); err != nil {
 		return fmt.Errorf("write %s: %w", path, err)
+	}
+	if err := os.Chmod(path, mode); err != nil {
+		return fmt.Errorf("chmod %s: %w", path, err)
 	}
 	return nil
 }
