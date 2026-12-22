@@ -1195,3 +1195,32 @@ func TestPoolLimitsParseDefaultAndValidate(t *testing.T) {
 		t.Fatal("Validate(PoolCPUs=-2) = nil, want error")
 	}
 }
+
+func TestProfileSizingConfigParseAndValidate(t *testing.T) {
+	parsed, err := Parse([]byte("profile_memory_headroom: 1.5\nprofile_min_memory_mib: 768\n"))
+	if err != nil {
+		t.Fatalf("Parse(profile sizing) error = %v", err)
+	}
+	if parsed.ProfileMemoryHeadroom != 1.5 || parsed.ProfileMinMemoryMiB != 768 {
+		t.Fatalf("parsed profile sizing = (%v, %d), want (1.5, 768)", parsed.ProfileMemoryHeadroom, parsed.ProfileMinMemoryMiB)
+	}
+
+	negHeadroom := DefaultConfig()
+	negHeadroom.ProfileMemoryHeadroom = -0.5
+	if err := negHeadroom.Validate(); err == nil {
+		t.Fatal("Validate(ProfileMemoryHeadroom=-0.5) = nil, want error")
+	}
+
+	negMinMem := DefaultConfig()
+	negMinMem.ProfileMinMemoryMiB = -1
+	if err := negMinMem.Validate(); err == nil {
+		t.Fatal("Validate(ProfileMinMemoryMiB=-1) = nil, want error")
+	}
+
+	if _, err := Parse([]byte("profile_memory_headroom: -1.0\n")); err == nil {
+		t.Fatal("Parse(profile_memory_headroom: -1.0) = nil, want error")
+	}
+	if _, err := Parse([]byte("profile_min_memory_mib: -256\n")); err == nil {
+		t.Fatal("Parse(profile_min_memory_mib: -256) = nil, want error")
+	}
+}

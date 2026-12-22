@@ -10,6 +10,7 @@ import (
 
 	"github.com/hanzhad/self-hosted-ci-runners/internal/config"
 	"github.com/hanzhad/self-hosted-ci-runners/internal/forge"
+	"github.com/hanzhad/self-hosted-ci-runners/internal/profiles"
 )
 
 func testConfig() config.Config {
@@ -1815,6 +1816,393 @@ func TestBigDrainSkipsInfeasibleWithoutLivelock(t *testing.T) {
 			}
 			if len(plan.Spawns) != 1 || plan.Spawns[0].JobID != 3 {
 				t.Fatalf("Spawns = %+v, want 1 spawn for little job 3", plan.Spawns)
+			}
+		})
+	}
+}
+
+func TestDrainBackfillDuringMegaAndBigDrain(t *testing.T) {
+	t0 := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+
+	t.Run("admits profiled short little job during mega drain", func(t *testing.T) {
+		cfg := testConfig()
+		cfg.Slots.Mega.Count = 1
+		cfg.Slots.Mega.MemoryMiB = 16384
+		cfg.Slots.Big.Count = 2
+		cfg.Slots.Big.MemoryMiB = 8192
+		cfg.Slots.Little.Count = 1
+		cfg.Slots.Little.MemoryMiB = 4096
+		cfg.MemoryFloorMiB = 2048
+
+		store := profiles.NewStore("", 0)
+		store.Record("org/alpha", "build", "sha-a", 4096, 300*time.Second, t0)
+		store.Record("org/alpha", "lint", "sha-b", 1024, 120*time.Second, t0)
+
+		activeBig := PodState{
+			Name:        "big-1",
+			RunnerName:  "big-1",
+			Repo:        "org/alpha",
+			JobID:       50,
+			JobName:     "build",
+			WorkflowSHA: "sha-a",
+			SlotClass:   config.SlotBig,
+			JobClass:    config.SlotBig,
+			CreatedAt:   t0.Add(-60 * time.Second),
+		}
+		megaJob := forge.WorkflowJob{ID: 100, RunID: 200, Name: "release", Status: "queued", Labels: []string{"self-hosted", "Linux", "mega"}, CreatedAt: t0}
+		littleJob := forge.WorkflowJob{ID: 101, RunID: 201, Name: "lint", Status: "queued", Labels: []string{"self-hosted", "Linux", "little"}, CreatedAt: t0.Add(time.Second)}
+
+		p := NewPlanner(WithIDGenerator(seqIDGen()))
+		plan := p.PlanTick(TickInput{
+			Now:           t0,
+			Config:        cfg,
+			MemoryAvailMB: intPtr(20000),
+			ActivePods:    []PodState{activeBig},
+			Profiles:      store,
+			RunHeadSHAs:   map[int64]string{200: "sha-m", 201: "sha-b"},
+			RepoSnapshots: map[string]RepoSnapshot{
+				"org/alpha": {PollOK: true, QueuedJobs: []forge.WorkflowJob{megaJob, littleJob}},
+			},
+		})
+
+		if plan.Draining == nil || plan.Draining.Ref != "200/100" {
+			t.Fatalf("expected active mega drain 200/100, got %+v", plan.Draining)
+		}
+		if plan.Waiting != "draining" {
+			t.Fatalf("Waiting = %q, want draining", plan.Waiting)
+		}
+		if len(plan.Spawns) != 1 || plan.Spawns[0].JobID != 101 || plan.Spawns[0].SlotClass != config.SlotLittle || plan.Spawns[0].JobClass != config.SlotLittle {
+			t.Fatalf("expected 1 little backfill spawn for job 101, got %+v", plan.Spawns)
+		}
+	})
+
+	t.Run("admits profiled short little job during big drain", func(t *testing.T) {
+		cfg := testConfig()
+		cfg.Slots.Mega.Count = 0
+		cfg.Slots.Big.Count = 2
+		cfg.Slots.Big.MemoryMiB = 8192
+		cfg.Slots.Little.Count = 1
+		cfg.Slots.Little.MemoryMiB = 4096
+		cfg.MemoryFloorMiB = 2048
+
+		store := profiles.NewStore("", 0)
+		store.Record("org/alpha", "build", "sha-a", 4096, 300*time.Second, t0)
+		store.Record("org/alpha", "lint", "sha-b", 1024, 120*time.Second, t0)
+
+		activeBig := PodState{
+			Name:        "big-1",
+			RunnerName:  "big-1",
+			Repo:        "org/alpha",
+			JobID:       51,
+			JobName:     "build",
+			WorkflowSHA: "sha-a",
+			SlotClass:   config.SlotBig,
+			JobClass:    config.SlotBig,
+			CreatedAt:   t0.Add(-30 * time.Second),
+		}
+		bigJob := forge.WorkflowJob{ID: 110, RunID: 210, Name: "build", Status: "queued", Labels: []string{"self-hosted", "Linux", "big"}, CreatedAt: t0}
+		littleJob := forge.WorkflowJob{ID: 111, RunID: 211, Name: "lint", Status: "queued", Labels: []string{"self-hosted", "Linux", "little"}, CreatedAt: t0.Add(time.Second)}
+
+		p := NewPlanner(WithIDGenerator(seqIDGen()))
+		plan := p.PlanTick(TickInput{
+			Now:           t0,
+			Config:        cfg,
+			MemoryAvailMB: intPtr(9000),
+			ActivePods:    []PodState{activeBig},
+			Profiles:      store,
+			RunHeadSHAs:   map[int64]string{210: "sha-a", 211: "sha-b"},
+			RepoSnapshots: map[string]RepoSnapshot{
+				"org/alpha": {PollOK: true, QueuedJobs: []forge.WorkflowJob{bigJob, littleJob}},
+			},
+		})
+
+		if plan.Draining == nil || plan.Draining.Ref != "210/110" {
+			t.Fatalf("expected active big drain 210/110, got %+v", plan.Draining)
+		}
+		if plan.Waiting != "draining" {
+			t.Fatalf("Waiting = %q, want draining", plan.Waiting)
+		}
+		if len(plan.Spawns) != 1 || plan.Spawns[0].JobID != 111 || plan.Spawns[0].SlotClass != config.SlotLittle || plan.Spawns[0].JobClass != config.SlotLittle {
+			t.Fatalf("expected 1 little backfill spawn for job 111, got %+v", plan.Spawns)
+		}
+	})
+
+	t.Run("rejects backfill for unprofiled, mismatched, too-long, or unprofiled-active scenarios", func(t *testing.T) {
+		cases := []struct {
+			name        string
+			setupStore  func(*profiles.Store)
+			activePod   PodState
+			runHeadSHAs map[int64]string
+		}{
+			{
+				name: "unprofiled little job",
+				setupStore: func(s *profiles.Store) {
+					s.Record("org/alpha", "build", "sha-a", 4096, 300*time.Second, t0)
+				},
+				activePod: PodState{
+					Name: "big-1", RunnerName: "big-1", Repo: "org/alpha", JobID: 50,
+					JobName: "build", WorkflowSHA: "sha-a", SlotClass: config.SlotBig, JobClass: config.SlotBig,
+					CreatedAt: t0.Add(-100 * time.Second),
+				},
+				runHeadSHAs: map[int64]string{201: "sha-b"},
+			},
+			{
+				name: "SHA-mismatched little job",
+				setupStore: func(s *profiles.Store) {
+					s.Record("org/alpha", "build", "sha-a", 4096, 300*time.Second, t0)
+					s.Record("org/alpha", "lint", "sha-old", 1024, 60*time.Second, t0)
+				},
+				activePod: PodState{
+					Name: "big-1", RunnerName: "big-1", Repo: "org/alpha", JobID: 50,
+					JobName: "build", WorkflowSHA: "sha-a", SlotClass: config.SlotBig, JobClass: config.SlotBig,
+					CreatedAt: t0.Add(-100 * time.Second),
+				},
+				runHeadSHAs: map[int64]string{201: "sha-new"},
+			},
+			{
+				name: "little job p95 duration exceeds remaining active window",
+				setupStore: func(s *profiles.Store) {
+					s.Record("org/alpha", "build", "sha-a", 4096, 300*time.Second, t0)
+					s.Record("org/alpha", "lint", "sha-b", 1024, 201*time.Second, t0)
+				},
+				activePod: PodState{
+					Name: "big-1", RunnerName: "big-1", Repo: "org/alpha", JobID: 50,
+					JobName: "build", WorkflowSHA: "sha-a", SlotClass: config.SlotBig, JobClass: config.SlotBig,
+					CreatedAt: t0.Add(-100 * time.Second),
+				},
+				runHeadSHAs: map[int64]string{201: "sha-b"},
+			},
+			{
+				name: "active pod unprofiled",
+				setupStore: func(s *profiles.Store) {
+					s.Record("org/alpha", "lint", "sha-b", 1024, 60*time.Second, t0)
+				},
+				activePod: PodState{
+					Name: "big-1", RunnerName: "big-1", Repo: "org/alpha", JobID: 50,
+					JobName: "unknown-job", WorkflowSHA: "sha-a", SlotClass: config.SlotBig, JobClass: config.SlotBig,
+					CreatedAt: t0.Add(-100 * time.Second),
+				},
+				runHeadSHAs: map[int64]string{201: "sha-b"},
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				cfg := testConfig()
+				cfg.Slots.Mega.Count = 1
+				cfg.Slots.Mega.MemoryMiB = 16384
+				cfg.Slots.Big.Count = 2
+				cfg.Slots.Big.MemoryMiB = 8192
+				cfg.Slots.Little.Count = 1
+				cfg.Slots.Little.MemoryMiB = 4096
+				cfg.MemoryFloorMiB = 2048
+
+				store := profiles.NewStore("", 0)
+				tc.setupStore(store)
+
+				megaJob := forge.WorkflowJob{ID: 100, RunID: 200, Name: "release", Status: "queued", Labels: []string{"self-hosted", "Linux", "mega"}, CreatedAt: t0}
+				littleJob := forge.WorkflowJob{ID: 101, RunID: 201, Name: "lint", Status: "queued", Labels: []string{"self-hosted", "Linux", "little"}, CreatedAt: t0.Add(time.Second)}
+
+				p := NewPlanner(WithIDGenerator(seqIDGen()))
+				plan := p.PlanTick(TickInput{
+					Now:           t0,
+					Config:        cfg,
+					MemoryAvailMB: intPtr(20000),
+					ActivePods:    []PodState{tc.activePod},
+					Profiles:      store,
+					RunHeadSHAs:   tc.runHeadSHAs,
+					RepoSnapshots: map[string]RepoSnapshot{
+						"org/alpha": {PollOK: true, QueuedJobs: []forge.WorkflowJob{megaJob, littleJob}},
+					},
+				})
+
+				if plan.Draining == nil {
+					t.Fatalf("expected active drain barrier, got nil")
+				}
+				if plan.Waiting != "draining" {
+					t.Fatalf("Waiting = %q, want draining", plan.Waiting)
+				}
+				if len(plan.Spawns) != 0 {
+					t.Fatalf("expected 0 spawns, got %+v", plan.Spawns)
+				}
+			})
+		}
+	})
+
+	t.Run("backfill never steals a big slot during drain", func(t *testing.T) {
+		cfg := testConfig()
+		cfg.Slots.Little.Count = 0
+		cfg.Slots.Big.Count = 2
+		cfg.Slots.Big.MemoryMiB = 8192
+		cfg.Slots.Big.StealAfterSeconds = 0
+		cfg.Slots.Mega.Count = 1
+		cfg.Slots.Mega.MemoryMiB = 16384
+		cfg.MemoryFloorMiB = 2048
+
+		store := profiles.NewStore("", 0)
+		store.Record("org/alpha", "build", "sha-a", 4096, 300*time.Second, t0)
+		store.Record("org/alpha", "lint", "sha-b", 1024, 60*time.Second, t0)
+
+		activeBig := PodState{
+			Name: "big-1", RunnerName: "big-1", Repo: "org/alpha", JobID: 50,
+			JobName: "build", WorkflowSHA: "sha-a", SlotClass: config.SlotBig, JobClass: config.SlotBig,
+			CreatedAt: t0.Add(-60 * time.Second),
+		}
+		megaJob := forge.WorkflowJob{ID: 100, RunID: 200, Name: "release", Status: "queued", Labels: []string{"self-hosted", "Linux", "mega"}, CreatedAt: t0}
+		littleJob := forge.WorkflowJob{ID: 101, RunID: 201, Name: "lint", Status: "queued", Labels: []string{"self-hosted", "Linux", "little"}, CreatedAt: t0.Add(time.Second)}
+
+		p := NewPlanner(WithIDGenerator(seqIDGen()))
+		plan := p.PlanTick(TickInput{
+			Now:           t0,
+			Config:        cfg,
+			MemoryAvailMB: intPtr(20000),
+			ActivePods:    []PodState{activeBig},
+			Profiles:      store,
+			RunHeadSHAs:   map[int64]string{200: "sha-m", 201: "sha-b"},
+			RepoSnapshots: map[string]RepoSnapshot{
+				"org/alpha": {PollOK: true, QueuedJobs: []forge.WorkflowJob{megaJob, littleJob}},
+			},
+		})
+
+		if plan.Draining == nil {
+			t.Fatalf("expected active drain barrier, got nil")
+		}
+		if len(plan.Spawns) != 0 {
+			t.Fatalf("expected 0 spawns (never steal big during drain), got %+v", plan.Spawns)
+		}
+	})
+}
+
+func TestP95MemorySizing(t *testing.T) {
+	t0 := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+
+	cases := []struct {
+		name        string
+		headroom    float64
+		minMemMiB   int
+		recordedMem int
+		recordedSHA string
+		runSHA      string
+		record      bool
+		wantMemMiB  int
+	}{
+		{
+			name:        "ceil(p95 * headroom)",
+			headroom:    1.25,
+			minMemMiB:   512,
+			recordedMem: 1001,
+			recordedSHA: "sha-1",
+			runSHA:      "sha-1",
+			record:      true,
+			wantMemMiB:  1252,
+		},
+		{
+			name:        "default headroom when <= 1.0",
+			headroom:    0,
+			minMemMiB:   0,
+			recordedMem: 1000,
+			recordedSHA: "sha-1",
+			runSHA:      "sha-1",
+			record:      true,
+			wantMemMiB:  1250,
+		},
+		{
+			name:        "respects default minimum memory floor",
+			headroom:    1.25,
+			minMemMiB:   0,
+			recordedMem: 200,
+			recordedSHA: "sha-1",
+			runSHA:      "sha-1",
+			record:      true,
+			wantMemMiB:  DefaultProfileMinMemoryMiB,
+		},
+		{
+			name:        "respects custom ProfileMinMemoryMiB floor",
+			headroom:    1.25,
+			minMemMiB:   768,
+			recordedMem: 200,
+			recordedSHA: "sha-1",
+			runSHA:      "sha-1",
+			record:      true,
+			wantMemMiB:  768,
+		},
+		{
+			name:        "caps at slot memory_mib",
+			headroom:    1.25,
+			minMemMiB:   512,
+			recordedMem: 4000,
+			recordedSHA: "sha-1",
+			runSHA:      "sha-1",
+			record:      true,
+			wantMemMiB:  4096,
+		},
+		{
+			name:        "falls back to slot memory_mib when unprofiled",
+			headroom:    1.25,
+			minMemMiB:   512,
+			record:      false,
+			wantMemMiB:  4096,
+		},
+		{
+			name:        "falls back to slot memory_mib when P95MemoryMiB is zero",
+			headroom:    1.25,
+			minMemMiB:   512,
+			recordedMem: 0,
+			recordedSHA: "sha-1",
+			runSHA:      "sha-1",
+			record:      true,
+			wantMemMiB:  4096,
+		},
+		{
+			name:        "falls back to slot memory_mib on SHA mismatch",
+			headroom:    1.25,
+			minMemMiB:   512,
+			recordedMem: 1000,
+			recordedSHA: "sha-old",
+			runSHA:      "sha-new",
+			record:      true,
+			wantMemMiB:  4096,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := testConfig()
+			cfg.Slots.Little.Count = 1
+			cfg.Slots.Little.MemoryMiB = 4096
+			cfg.ProfileMemoryHeadroom = tc.headroom
+			cfg.ProfileMinMemoryMiB = tc.minMemMiB
+
+			store := profiles.NewStore("", 0)
+			if tc.record {
+				store.Record("org/alpha", "unit-test", tc.recordedSHA, tc.recordedMem, 60*time.Second, t0)
+			}
+
+			job := forge.WorkflowJob{
+				ID:        300,
+				RunID:     400,
+				Name:      "unit-test",
+				Status:    "queued",
+				Labels:    []string{"self-hosted", "Linux", "little"},
+				CreatedAt: t0,
+			}
+
+			p := NewPlanner(WithIDGenerator(seqIDGen()))
+			plan := p.PlanTick(TickInput{
+				Now:         t0,
+				Config:      cfg,
+				Profiles:    store,
+				RunHeadSHAs: map[int64]string{400: tc.runSHA},
+				RepoSnapshots: map[string]RepoSnapshot{
+					"org/alpha": {PollOK: true, QueuedJobs: []forge.WorkflowJob{job}},
+				},
+			})
+
+			if len(plan.Spawns) != 1 {
+				t.Fatalf("expected 1 spawn, got %+v", plan.Spawns)
+			}
+			if plan.Spawns[0].MemoryMiB != tc.wantMemMiB {
+				t.Fatalf("MemoryMiB = %d, want %d", plan.Spawns[0].MemoryMiB, tc.wantMemMiB)
 			}
 		})
 	}
