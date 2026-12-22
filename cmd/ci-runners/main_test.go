@@ -1600,3 +1600,41 @@ func TestNewDaemonForgeClientResolvesGitHubProvider(t *testing.T) {
 		t.Fatal("newDaemonForgeClient() returned nil client")
 	}
 }
+
+func TestPrintHumanStatusPoolLine(t *testing.T) {
+	t.Run("prints pool line when Pool is non-nil", func(t *testing.T) {
+		snap := daemon.StatusSnapshot{
+			Schema:  daemon.StatusSchemaVersion,
+			Version: "v2.0.0",
+			Commit:  "abc1234",
+			Pool: &daemon.PoolStatus{
+				MemoryUsedMiB:  6144,
+				MemoryLimitMiB: 16384,
+				CPUsUsed:       6,
+				CPUsLimit:      8,
+			},
+		}
+		var buf bytes.Buffer
+		printHumanStatus(&buf, snap)
+		out := buf.String()
+		want := "pool: mem=6144/16384MiB cpu=6/8"
+		if !strings.Contains(out, want) {
+			t.Fatalf("printHumanStatus() output missing %q:\n%s", want, out)
+		}
+	})
+
+	t.Run("omits pool line when Pool is nil", func(t *testing.T) {
+		snap := daemon.StatusSnapshot{
+			Schema:  daemon.StatusSchemaVersion,
+			Version: "v2.0.0",
+			Commit:  "abc1234",
+			Pool:    nil,
+		}
+		var buf bytes.Buffer
+		printHumanStatus(&buf, snap)
+		out := buf.String()
+		if strings.Contains(out, "pool:") {
+			t.Fatalf("printHumanStatus() output unexpectedly contains \"pool:\":\n%s", out)
+		}
+	})
+}

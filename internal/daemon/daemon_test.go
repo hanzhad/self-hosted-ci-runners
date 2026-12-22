@@ -2434,3 +2434,213 @@ func TestJobProfileRecordingOnPodCompletion(t *testing.T) {
 		}
 	})
 }
+
+func TestStatusSnapshotPoolTelemetry(t *testing.T) {
+	t0 := time.Date(2026, 4, 21, 12, 0, 0, 0, time.UTC)
+
+	t.Run("populated in RunOnce when pool limits are configured", func(t *testing.T) {
+		cfg := daemonTestConfig(t)
+		cfg.PoolMemoryMiB = 16384
+		cfg.PoolCPUs = 8
+		fg := newFakeForge()
+		dk := &fakeDocker{
+			pods: []scheduler.PodState{
+				{
+					Name:       "pod-little",
+					Repo:       "org/app",
+					RunnerName: "pod-little",
+					SlotClass:  config.SlotLittle,
+					JobClass:   config.SlotLittle,
+					CreatedAt:  t0,
+				},
+				{
+					Name:       "pod-big",
+					Repo:       "org/app",
+					RunnerName: "pod-big",
+					SlotClass:  config.SlotBig,
+					JobClass:   config.SlotBig,
+					CreatedAt:  t0,
+				},
+			},
+		}
+
+		d, err := NewDaemon(cfg, fg, dk, fakeTokens{owners: []auth.OwnerTokenMeta{{Owner: "org"}}},
+			WithClock(func() time.Time { return t0 }),
+		)
+		if err != nil {
+			t.Fatalf("NewDaemon() error = %v", err)
+		}
+
+		if _, err := d.RunOnce(context.Background()); err != nil {
+			t.Fatalf("RunOnce() error = %v", err)
+		}
+		snap := d.Snapshot()
+		if snap.Pool == nil {
+			t.Fatal("StatusSnapshot.Pool = nil, want non-nil when pool limits are set")
+		}
+		want := PoolStatus{
+			MemoryUsedMiB:  6144,
+			MemoryLimitMiB: 16384,
+			CPUsUsed:       6,
+			CPUsLimit:      8,
+		}
+		if *snap.Pool != want {
+			t.Fatalf("StatusSnapshot.Pool = %+v, want %+v", *snap.Pool, want)
+		}
+
+		raw, err := json.Marshal(snap)
+		if err != nil {
+			t.Fatalf("json.Marshal(snap) error = %v", err)
+		}
+		var payload map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &payload); err != nil {
+			t.Fatalf("json.Unmarshal(payload) error = %v", err)
+		}
+		poolRaw, ok := payload["pool"]
+		if !ok {
+			t.Fatalf("JSON payload missing \"pool\" key: %s", string(raw))
+		}
+		var poolMap map[string]int
+		if err := json.Unmarshal(poolRaw, &poolMap); err != nil {
+			t.Fatalf("json.Unmarshal(pool) error = %v", err)
+		}
+		wantJSON := map[string]int{
+			"memory_used_mib":  6144,
+			"memory_limit_mib": 16384,
+			"cpus_used":        6,
+			"cpus_limit":       8,
+		}
+		if !reflect.DeepEqual(poolMap, wantJSON) {
+			t.Fatalf("pool JSON = %v, want %v", poolMap, wantJSON)
+		}
+	})
+
+	t.Run("populated in RunOnce when only one pool limit is configured", func(t *testing.T) {
+		for _, tc := range []struct {
+			name      string
+			memLimit  int
+			cpuLimit  int
+			wantLimit PoolStatus
+		}{
+			{
+				name:     "memory only",
+				memLimit: 8192,
+				cpuLimit: 0,
+				wantLimit: PoolStatus{
+					MemoryUsedMiB:  2048,
+					MemoryLimitMiB: 8192,
+					CPUsUsed:       2,
+					CPUsLimit:      0,
+				},
+			},
+			{
+				name:     "cpus only",
+				memLimit: 0,
+				cpuLimit: 4,
+				wantLimit: PoolStatus{
+					MemoryUsedMiB:  2048,
+					MemoryLimitMiB: 0,
+					CPUsUsed:       2,
+					CPUsLimit:      4,
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				cfg := daemonTestConfig(t)
+				cfg.PoolMemoryMiB = tc.memLimit
+				cfg.PoolCPUs = tc.cpuLimit
+				dk := &fakeDocker{
+					pods: []scheduler.PodState{
+						{
+							Name:       "pod-little",
+							Repo:       "org/app",
+							RunnerName: "pod-little",
+							SlotClass:  config.SlotLittle,
+							JobClass:   config.SlotLittle,
+							CreatedAt:  t0,
+						},
+					},
+				}
+
+				d, err := NewDaemon(cfg, newFakeForge(), dk, fakeTokens{owners: []auth.OwnerTokenMeta{{Owner: "org"}}},
+					WithClock(func() time.Time { return t0 }),
+				)
+				if err != nil {
+					t.Fatalf("NewDaemon() error = %v", err)
+				}
+
+				if _, err := d.RunOnce(context.Background()); err != nil {
+					t.Fatalf("RunOnce() error = %v", err)
+				}
+				snap := d.Snapshot()
+				if snap.Pool == nil {
+					t.Fatal("StatusSnapshot.Pool = nil, want non-nil")
+				}
+				if *snap.Pool != tc.wantLimit {
+					t.Fatalf("StatusSnapshot.Pool = %+v, want %+v", *snap.Pool, tc.wantLimit)
+				}
+			})
+		}
+	})
+
+	t.Run("nil and omitted from JSON when pool limits are unset", func(t *testing.T) {
+		cfg := daemonTestConfig(t)
+		cfg.PoolMemoryMiB = 0
+		cfg.PoolCPUs = 0
+		dk := &fakeDocker{}
+
+		d, err := NewDaemon(cfg, newFakeForge(), dk, fakeTokens{owners: []auth.OwnerTokenMeta{{Owner: "org"}}},
+			WithClock(func() time.Time { return t0 }),
+		)
+		if err != nil {
+			t.Fatalf("NewDaemon() error = %v", err)
+		}
+
+		if _, err := d.RunOnce(context.Background()); err != nil {
+			t.Fatalf("RunOnce() error = %v", err)
+		}
+		snap := d.Snapshot()
+		if snap.Pool != nil {
+			t.Fatalf("StatusSnapshot.Pool = %+v, want nil when pool limits are zero", *snap.Pool)
+		}
+
+		raw, err := json.Marshal(snap)
+		if err != nil {
+			t.Fatalf("json.Marshal(snap) error = %v", err)
+		}
+		var payload map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &payload); err != nil {
+			t.Fatalf("json.Unmarshal(payload) error = %v", err)
+		}
+		if _, ok := payload["pool"]; ok {
+			t.Fatalf("JSON payload unexpectedly contains \"pool\" key: %s", string(raw))
+		}
+	})
+
+	t.Run("Clone deep-copies Pool", func(t *testing.T) {
+		orig := StatusSnapshot{
+			Pool: &PoolStatus{
+				MemoryUsedMiB:  2048,
+				MemoryLimitMiB: 16384,
+				CPUsUsed:       2,
+				CPUsLimit:      8,
+			},
+		}
+		cloned := orig.Clone()
+		if cloned.Pool == nil {
+			t.Fatal("cloned.Pool = nil, want non-nil")
+		}
+		if cloned.Pool == orig.Pool {
+			t.Fatal("cloned.Pool shares pointer with orig.Pool, want deep copy")
+		}
+		if *cloned.Pool != *orig.Pool {
+			t.Fatalf("cloned.Pool = %+v, want %+v", *cloned.Pool, *orig.Pool)
+		}
+
+		cloned.Pool.MemoryUsedMiB = 9999
+		cloned.Pool.CPUsUsed = 7
+		if orig.Pool.MemoryUsedMiB != 2048 || orig.Pool.CPUsUsed != 2 {
+			t.Fatalf("mutating cloned.Pool mutated orig.Pool: %+v", *orig.Pool)
+		}
+	})
+}
