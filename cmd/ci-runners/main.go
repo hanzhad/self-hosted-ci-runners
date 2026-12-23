@@ -30,6 +30,7 @@ import (
 	"github.com/hanzhad/self-hosted-ci-runners/internal/network"
 	"github.com/hanzhad/self-hosted-ci-runners/internal/registry"
 	"github.com/hanzhad/self-hosted-ci-runners/internal/setup"
+	"github.com/hanzhad/self-hosted-ci-runners/internal/upgrade"
 	"github.com/hanzhad/self-hosted-ci-runners/internal/vm"
 	"gopkg.in/yaml.v3"
 )
@@ -52,6 +53,11 @@ type cliDeps struct {
 	setupCheckerWithOpts func(context.Context, setup.Options) setup.Report
 	firewallInstaller    func(context.Context, setup.FirewallInstallOptions) error
 	runtimeDirInstaller  func(context.Context, setup.RuntimeDirInstallOptions) error
+	upgradeRunner        func(context.Context, upgrade.Options) upgrade.Result
+	upgradeDocker        upgrade.CommandRunner
+	upgradeVerifyTmpfs   upgrade.VerifyTmpfsFunc
+	upgradeForwardGOOS   string
+	upgradeDockerGID     string
 }
 
 func defaultCLIDeps() cliDeps {
@@ -170,6 +176,12 @@ func runCLI(args []string, stdin io.Reader, stdout, stderr io.Writer, deps cliDe
 		}
 		return 0
 
+	case "upgrade":
+		return runUpgradeCmd(rest, stdout, stderr, deps)
+
+	case "_upgrade-helper":
+		return runUpgradeHelperCmd(rest, stdout, stderr, deps)
+
 	case "_sock-proxy":
 		if err := runSockProxyCmd(rest, stdin, stdout, stderr, deps); err != nil {
 			fmt.Fprintf(stderr, "ci-runners _sock-proxy: %v\n", err)
@@ -197,6 +209,7 @@ func printUsage(w io.Writer) {
 	_, _ = fmt.Fprintln(w, "  resume        Resume spawning runner containers")
 	_, _ = fmt.Fprintln(w, "  setup         Check host readiness for the active profile and print remediation")
 	_, _ = fmt.Fprintln(w, "  doctor        Check host readiness, config, and Control API /health")
+	_, _ = fmt.Fprintln(w, "  upgrade       Upgrade runner, egress, and orchestrator images without unlock")
 	_, _ = fmt.Fprintln(w, "  mcp           Run the stdio MCP server (ci_status, ci_doctor, ci_job_logs)")
 	_, _ = fmt.Fprintln(w, "  version             Print version and commit information")
 	_, _ = fmt.Fprintln(w, "  cache-prune-helper  Prune a host cache directory to a byte limit")

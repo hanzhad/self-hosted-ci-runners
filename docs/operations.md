@@ -215,6 +215,37 @@ docker compose up -d --force-recreate orchestrator
 
 3. Run one final `ci-runners unlock` (or `scripts/unlock.sh`) to restore RAM-only tokens in `/run/ci-runners/pat.d` (and `secrets.d/` if using GitHub Apps via `pin-vault`). Future container recreations preserve them until host reboot. Set `CI_RUNNERS_SOCKET` to override the socket path or `CI_REGISTRY_CACHE_CAP_GB` to cap registry disk usage. Set `CI_ORCHESTRATOR_IMAGE` to override the helper image used for isolated `ci-runner-cache` pruning.
 
+### Zero-Unlock Upgrades (`ci-runners upgrade`)
+
+With `/run/ci-runners` mounted as a host `tmpfs` bind mount, upgrades keep RAM-only credentials (`pat.d/` and `secrets.d/`) intact across container recreations:
+
+```sh
+# Preview planned changes without pulling or modifying containers
+ci-runners upgrade --dry-run
+
+# Upgrade runner, egress, and orchestrator to a specific release tag (or @sha256:...)
+ci-runners upgrade --version v1.2.3
+
+# Upgrade a subset of components with custom timeouts and JSON output
+ci-runners upgrade --only runner,egress --timeout 15m --health-timeout 45s --json
+
+# Run the upgrade inside an isolated detached helper container (mounts only docker.sock and state dir, never /run/ci-runners)
+ci-runners upgrade --detach --version v1.2.3
+```
+
+Key flags:
+- `--version <tag>`: Target image tag or `@sha256:...` digest (omitting re-pulls the current tag).
+- `--only <csv>`: Subset of `runner,egress,orchestrator` (always applied in order: `runner`, `egress`, `orchestrator`).
+- `--timeout <duration>` / `--health-timeout <duration>`: Drain wait (default `30m`) and post-start readiness timeout (default `60s`).
+- `--dry-run`: Read-only plan without pulling images or modifying containers.
+- `--no-rollback`: Keep a failed container for inspection instead of rolling back.
+- `--allow-pat-wipe`: Explicitly allow recreating a legacy anonymous container `tmpfs`.
+- `--detach`: Launch a detached `--rm` helper container from the current orchestrator image ID.
+- `--json`: Emit machine-readable JSON (`exit_code`, `updated_components`, `skipped_components`, `warnings`, `rolled_back`).
+- `--orchestrator-container`, `--egress-container`, `--socket`, `--addr`, `--token-file`: Override container names and Control API transport.
+
+Exit codes: `0` success/up-to-date/dry-run, `1` preflight/pull/drain/clean-rollback failure, `2` CLI usage error, `3` partial failure (rollback also failed). On Windows and macOS (without local Docker), `ci-runners upgrade` forwards automatically to `wsl.exe` or `limactl shell`.
+
 ### Host Cache (`ci-runner-cache`) and Safe Reset
 
 Each runner pod mounts the shared `ci-runner-cache` Docker volume at `/mnt/cache` without manual volume creation. `ci-pod-init` links `/home/runner/.cache` to `/mnt/cache/xdg` and `/opt/hostedtoolcache` to `/mnt/cache/toolcache`, keeping `AGENT_TOOLSDIRECTORY` and `XDG_CACHE_HOME` active without per-language cache overrides.
