@@ -105,7 +105,10 @@ forge:
 - **`auth_mode: app`** (recommended after migration): disables PAT fallback completely.
 - **Optional `installations:` map:** you can pin `<owner>: <installation_id>` under `forge.github.installations` if you want to skip installation lookup.
 
-`orchestrator` hot-reloads `config.yaml` by SHA-256 hash without restarting the container or killing running pods.
+> [!IMPORTANT]
+> `forge.github` fields (`app_id`, `auth_mode`, `installations`) are **startup-bound**.
+> Unlike live-reloaded fields (`repos`, `slots`, `egress_mode`, `host_tag`), `orchestrator` constructs its token provider once at startup and ignores `forge.github` edits during hot-reload.
+> After adding or changing `forge.github`, wait for `pods=0`, restart the `ci-runners` orchestrator container, and re-run `pin-vault unlock` (or `ci-runners unlock --app --app-id <APP_ID> --stdin`).
 
 ### Store One `PEM` Key per Host in `pin-vault`
 
@@ -159,20 +162,21 @@ You do not need to change `app_id`, repository installations, or CI workflows wh
 
 ### What Keeps Keys vs What Clears Keys
 
-- **Keeps RAM keys (`locked=false`):** updating `config.yaml` (hot-reload by SHA-256) and updating worker images (`ci-runner`).
-- **Clears RAM keys (`locked=true`):** recreating or restarting the `ci-runners` orchestrator container or rebooting the host. The default `docker-compose.yml` mounts a container-scoped `tmpfs` at `/run/ci-runners`, so `/run/ci-runners/pat.d` and `/run/ci-runners/secrets.d` reset on container recreation. Re-run `pin-vault unlock` afterward.
+- **Keeps RAM keys (`locked=false`):** updating live-reloaded `config.yaml` fields (`repos`, `slots`, `egress_mode`, `host_tag`) and updating worker images (`ci-runner`).
+- **Clears RAM keys (`locked=true`):** changing startup-bound fields (`forge.github`, `runtime_profile`, `control_addr`, `paths`), recreating or restarting the `ci-runners` orchestrator container, or rebooting the host. The default `docker-compose.yml` mounts a container-scoped `tmpfs` at `/run/ci-runners`, so `/run/ci-runners/pat.d` and `/run/ci-runners/secrets.d` reset on container restart/recreation. Re-run `pin-vault unlock` afterward.
 
 ## 6. Post-Migration Cleanup Checklist
 
 After every repository in `repos:` is covered by your GitHub App installation:
 
 1. Switch `auth_mode: auto` to `auth_mode: app` in `config.yaml` on every host.
-2. Confirm `ci-runners status` reports `locked=false` and `paused=false`, and verify a test job runs cleanly on each host.
-3. Revoke every legacy fine-grained or classic PAT in GitHub (`Settings -> Developer settings -> Personal access tokens`).
-4. Remove legacy PAT entries from `pin-vault`:
+2. Wait for `pods=0`, restart the `ci-runners` orchestrator container, and re-run `pin-vault unlock` (required because `forge.github.auth_mode` is startup-bound).
+3. Confirm `ci-runners status` reports `locked=false` and `paused=false`, and verify a test job runs cleanly on each host before revoking legacy PATs.
+4. Revoke every legacy fine-grained or classic PAT in GitHub (`Settings -> Developer settings -> Personal access tokens`).
+5. Remove legacy PAT entries from `pin-vault`:
 
    ```sh
    pin-vault remove <legacy-pat-entry-name>
    ```
 
-5. Confirm no leftover `*.private-key*.pem` files remain in your local `Downloads` directory.
+6. Confirm no leftover `*.private-key*.pem` files remain in your local `Downloads` directory.
