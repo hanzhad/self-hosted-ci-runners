@@ -91,6 +91,8 @@ type Options struct {
 	DockerDaemonJSONPath string
 	KataConfigPaths      []string
 	KeepaliveTaskName    string
+	RuntimeDir           string
+	VerifyRuntimeTmpfs   func(path string, uid, gid uint32) error
 }
 
 type osFS struct{}
@@ -261,6 +263,7 @@ func Run(ctx context.Context, opts Options) Report {
 			checkWindowsKeepaliveTask(ctx, wslActive, runCmd, keepaliveTask),
 		}
 	}
+	checks = append(checks, checkRuntimeTmpfs(opts.RuntimeDir, opts.VerifyRuntimeTmpfs))
 	if usesDirectEgress {
 		checks = append(checks, checkDirectEgressFirewall(ctx, runCmd))
 	}

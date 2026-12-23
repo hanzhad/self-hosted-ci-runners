@@ -116,6 +116,7 @@ func findCheck(t *testing.T, r Report, name string) CheckResult {
 
 func TestRunAllReadyWSL(t *testing.T) {
 	r := Run(context.Background(), Options{
+		VerifyRuntimeTmpfs: func(string, uint32, uint32) error { return nil },
 		GOOS:   "linux",
 		FS:     newReadyFakeFS(),
 		RunCmd: readyRunner,
@@ -139,6 +140,7 @@ func TestRunAllReadyWSL(t *testing.T) {
 
 func TestRunNonWSLSkipsKeepaliveTask(t *testing.T) {
 	r := Run(context.Background(), Options{
+		VerifyRuntimeTmpfs: func(string, uint32, uint32) error { return nil },
 		GOOS:   "linux",
 		FS:     newReadyFakeFS(),
 		RunCmd: readyRunner,
@@ -531,6 +533,7 @@ func TestRunLinuxKataVZProfile(t *testing.T) {
 	fsys.files[DefaultDockerDaemonJSONPath] = `{"runtimes":{"kata-vz":{"runtimeType":"io.containerd.kata.v2"}}}`
 
 	r := Run(context.Background(), Options{
+		VerifyRuntimeTmpfs: func(string, uint32, uint32) error { return nil },
 		GOOS:           "linux",
 		RuntimeProfile: config.RuntimeKataVZ,
 		FS:             fsys,
@@ -576,6 +579,7 @@ func TestRunLinuxKataVZProfile(t *testing.T) {
 func TestRunLinuxSysboxAllReadyNonWSL(t *testing.T) {
 	t.Setenv("PIN_VAULT_WRAP", "")
 	r := Run(context.Background(), Options{
+		VerifyRuntimeTmpfs: func(string, uint32, uint32) error { return nil },
 		GOOS:           "linux",
 		RuntimeProfile: config.RuntimeSysbox,
 		FS:             newReadySysboxFS(),
@@ -828,6 +832,7 @@ func TestRunLinuxSysboxPinVaultWrapChecks(t *testing.T) {
 			fsys.stats["/usr/local/bin/nonexec-wrap"] = fakeFileInfo{name: "nonexec-wrap", mode: 0o644}
 
 			r := Run(context.Background(), Options{
+				VerifyRuntimeTmpfs: func(string, uint32, uint32) error { return nil },
 				GOOS:           "linux",
 				RuntimeProfile: config.RuntimeSysbox,
 				PinVaultWrap:   tc.pinWrap,
@@ -952,6 +957,7 @@ func TestRunDirectEgressFirewallChecks(t *testing.T) {
 
 	t.Run("allowlist_only_does_not_require_cidirect0", func(t *testing.T) {
 		r := Run(context.Background(), Options{
+			VerifyRuntimeTmpfs: func(string, uint32, uint32) error { return nil },
 			GOOS:   "linux",
 			Config: &allowlistCfg,
 			FS:     newReadyFakeFS(),
@@ -1094,6 +1100,7 @@ func TestRunDirectEgressFirewallChecks(t *testing.T) {
 
 			t.Run("all_direct_firewall_rules_present", func(t *testing.T) {
 				r := Run(context.Background(), Options{
+					VerifyRuntimeTmpfs: func(string, uint32, uint32) error { return nil },
 					GOOS:           "linux",
 					RuntimeProfile: p.profile,
 					Config:         &cfgCopy,
