@@ -314,6 +314,7 @@ func TestCLIUpgradeHelperHiddenAndPlanParsing(t *testing.T) {
 
 func TestCLIUpgradeDetachLaunchesIsolatedHelperContainer(t *testing.T) {
 	const oldImageID = "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+	const targetImage = "ghcr.io/hanzhad/self-hosted-ci-runners/orchestrator:v1.5.0"
 	const controlNet = "myproj_ci-runners-ctrl"
 	const hostStateDir = "/var/lib/ci-runners"
 
@@ -339,14 +340,24 @@ func TestCLIUpgradeDetachLaunchesIsolatedHelperContainer(t *testing.T) {
 	}
 
 	var runCall []string
-	for _, call := range fakeDocker.calls {
-		if len(call) >= 2 && call[0] == "docker" && call[1] == "run" {
-			runCall = call
-			break
+	pullIdx, runIdx := -1, -1
+	for i, call := range fakeDocker.calls {
+		if len(call) >= 3 && call[0] == "docker" && call[1] == "pull" && call[2] == targetImage {
+			pullIdx = i
 		}
+		if len(call) >= 2 && call[0] == "docker" && call[1] == "run" && runIdx < 0 {
+			runIdx = i
+			runCall = call
+		}
+	}
+	if pullIdx < 0 {
+		t.Fatalf("expected docker pull %s before detached helper run, got calls: %v", targetImage, fakeDocker.calls)
 	}
 	if len(runCall) == 0 {
 		t.Fatalf("expected docker run call for detached helper, got calls: %v", fakeDocker.calls)
+	}
+	if runIdx <= pullIdx {
+		t.Fatalf("expected docker run after docker pull (pullIdx=%d runIdx=%d), got calls: %v", pullIdx, runIdx, fakeDocker.calls)
 	}
 	joined := strings.Join(runCall, " ")
 
@@ -359,7 +370,7 @@ func TestCLIUpgradeDetachLaunchesIsolatedHelperContainer(t *testing.T) {
 		"--label ci-runners.upgrade-helper=true",
 		"-v /var/run/docker.sock:/var/run/docker.sock:rw",
 		"-v " + hostStateDir + ":/var/lib/ci-runners:rw",
-		oldImageID + " _upgrade-helper --plan ",
+		targetImage + " _upgrade-helper --plan ",
 	} {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("detached helper args missing %q:\n%s", want, joined)
