@@ -74,6 +74,9 @@ fresh() {
   CALLS="$T/calls.log"
   PREBUILT="$T/prebuilt-ci-runners"
   PROC_VER="$T/proc-version"
+  CI_RUNNERS_DOCKER_DATA_ROOT=""
+  CI_RUNNERS_DOCKER_DAEMON_JSON=""
+  WSL_DISTRO_NAME=""
   mkdir -p "$HOME_DIR" "$MOCKBIN"
   : > "$CALLS"
   printf 'Linux version 6.8.0-generic (gcc)\n' > "$PROC_VER"
@@ -275,9 +278,158 @@ run_installer() {
       PATH="$MOCKBIN:$SYSBIN" \
       CALLS="$CALLS" \
       CI_RUNNERS_PROC_VERSION="$PROC_VER" \
+      ${CI_RUNNERS_DOCKER_DATA_ROOT:+"CI_RUNNERS_DOCKER_DATA_ROOT=$CI_RUNNERS_DOCKER_DATA_ROOT"} \
+      ${CI_RUNNERS_DOCKER_DAEMON_JSON:+"CI_RUNNERS_DOCKER_DAEMON_JSON=$CI_RUNNERS_DOCKER_DAEMON_JSON"} \
+      ${WSL_DISTRO_NAME:+"WSL_DISTRO_NAME=$WSL_DISTRO_NAME"} \
       bash "$INSTALLER" "$@" 2>&1
   )
   RC=$?
+}
+
+mock_stat_fs() {
+  local fstype=$1
+  cat > "$MOCKBIN/stat" <<EOF
+#!/usr/bin/env bash
+case " \$* " in
+  *" -f "*%T*|*" -fc "*%T*|*" --file-system "*%T*)
+    printf '%s\n' "$fstype"
+    exit 0
+    ;;
+esac
+exec "$SYSBIN/stat" "\$@"
+EOF
+  chmod +x "$MOCKBIN/stat"
+}
+
+mock_findmnt() {
+  local fstype=$1
+  cat > "$MOCKBIN/findmnt" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' "$fstype"
+EOF
+  chmod +x "$MOCKBIN/findmnt"
+}
+
+mock_xfs_info() {
+  local ftype=$1
+  cat > "$MOCKBIN/xfs_info" <<EOF
+#!/usr/bin/env bash
+printf 'meta-data=/dev/sdb               isize=512    agcount=4, agsize=65536 blks\n'
+printf 'naming   =version 2              bsize=4096   ascii-ci=0, ftype=%s\n' "$ftype"
+EOF
+  chmod +x "$MOCKBIN/xfs_info"
+}
+
+mock_sudo() {
+  cat > "$MOCKBIN/sudo" <<'EOF'
+#!/usr/bin/env bash
+exec "$@"
+EOF
+  chmod +x "$MOCKBIN/sudo"
+}
+
+mock_systemctl() {
+  local systemd_ok=${1:-1}
+  local sock_active=${2:-1}
+  local svc_active=${3:-1}
+  cat > "$MOCKBIN/systemctl" <<EOF
+#!/usr/bin/env bash
+cmd="\${1:-}"
+if [ "$systemd_ok" -ne 1 ]; then
+  if [ "\$cmd" = "is-system-running" ]; then
+    printf 'offline\n'
+    exit 1
+  fi
+  printf "System has not been booted with systemd as init system (PID 1). Can't operate.\n" >&2
+  exit 1
+fi
+case "\$cmd" in
+  is-system-running)
+    printf 'running\n'
+    exit 0
+    ;;
+  is-active)
+    unit="\${2:-}"
+    case "\$unit" in
+      docker.socket)
+        if [ "$sock_active" -eq 1 ]; then printf 'active\n'; exit 0; fi
+        printf 'inactive\n'; exit 3
+        ;;
+      docker.service|docker)
+        if [ "$svc_active" -eq 1 ]; then printf 'active\n'; exit 0; fi
+        printf 'inactive\n'; exit 3
+        ;;
+      *)
+        printf 'inactive\n'; exit 3
+        ;;
+    esac
+    ;;
+  stop|start|restart|daemon-reload)
+    printf 'systemctl %s\n' "\$*" >> "\$CALLS"
+    exit 0
+    ;;
+  *)
+    printf 'systemctl %s\n' "\$*" >> "\$CALLS"
+    exit 0
+    ;;
+esac
+EOF
+  chmod +x "$MOCKBIN/systemctl"
+}
+
+mock_dpkg() {
+  local pkg_name=${1:-sysbox-ce}
+  local installed=${2:-0}
+  local unpack_rc=${3:-0}
+  local configure_rc=${4:-0}
+  local mutate_daemon_json=${5:-}
+  cat > "$MOCKBIN/dpkg" <<EOF
+#!/usr/bin/env bash
+printf 'dpkg %s\n' "\$*" >> "\$CALLS"
+case "\${1:-}" in
+  -s|--status)
+    if [ "\${2:-}" = "$pkg_name" ] && [ "$installed" -eq 1 ]; then
+      printf 'Package: %s\nStatus: install ok installed\n' "$pkg_name"
+      exit 0
+    fi
+    exit 1
+    ;;
+  --unpack)
+    exit "$unpack_rc"
+    ;;
+  --configure)
+    if [ "$configure_rc" -ne 0 ] && [ -n "$mutate_daemon_json" ]; then
+      printf '{"runtimes":{"sysbox-runc":{"path":"/usr/bin/sysbox-runc"}}}\n' > "$mutate_daemon_json"
+    fi
+    exit "$configure_rc"
+    ;;
+  --remove|-r|--purge|-P)
+    exit 0
+    ;;
+  *)
+    exit 0
+    ;;
+esac
+EOF
+  chmod +x "$MOCKBIN/dpkg"
+}
+
+mock_dpkg_deb() {
+  local pkg_name=${1:-sysbox-ce}
+  cat > "$MOCKBIN/dpkg-deb" <<EOF
+#!/usr/bin/env bash
+printf 'dpkg-deb %s\n' "\$*" >> "\$CALLS"
+case "\${1:-}" in
+  -f|--field)
+    if [ "\${3:-}" = "Package" ]; then
+      printf '%s\n' "$pkg_name"
+      exit 0
+    fi
+    ;;
+esac
+printf '%s\n' "$pkg_name"
+EOF
+  chmod +x "$MOCKBIN/dpkg-deb"
 }
 
 run_installer_with_legacy_env() {
@@ -455,10 +607,15 @@ check "Native Linux exits 0" rc_zero
 check "Native Linux selects sysbox in config" file_has "$HOME_DIR/.config/ci-runners/config.yaml" '^runtime_profile:[[:space:]]*sysbox$'
 check "Native Linux runs ci-runners setup --profile sysbox" called '^ci-runners setup .*--profile[= ]sysbox'
 
-# 6b. WSL2 defaults to kata-dragonball
+# 6b. WSL2 falls back to kata-dragonball when backing fs is 9p (hermetic)
 fresh
 mock_uname Linux 6.6.87.2-microsoft-standard-WSL2 x86_64
 printf 'Linux version 6.6.87.2-microsoft-standard-WSL2 (gcc)\n' > "$PROC_VER"
+CI_RUNNERS_DOCKER_DATA_ROOT="$T/docker-root"
+mkdir -p "$CI_RUNNERS_DOCKER_DATA_ROOT"
+mock_stat_fs 9p
+mock_findmnt 9p
+mock_xfs_info 0
 mock_docker
 run_installer --bin-path "$PREBUILT" --skip-compose
 check "WSL2 exits 0" rc_zero
@@ -790,6 +947,373 @@ check "unrelated setup failure does not invoke docker compose up" not_called '^d
 # 12c. install.sh contains explicit runtime_tmpfs gate remediation referencing --install-runtime-dir
 check "install.sh references runtime_tmpfs gate" grep -Eq -- 'runtime_tmpfs' "$INSTALLER"
 check "install.sh references sudo ci-runners setup --install-runtime-dir" grep -Fq -- 'sudo ci-runners setup --install-runtime-dir' "$INSTALLER"
+
+# ==============================================================================
+# 13. WSL2 profile auto-selection (hermetic kernel + filesystem detection)
+# ==============================================================================
+# 13a. WSL2 6.18.33 + ext4 (stat reports ext2/ext3, findmnt reports ext4) -> sysbox
+fresh
+mock_uname Linux 6.18.33.2-microsoft-standard-WSL2 x86_64
+printf 'Linux version 6.18.33.2-microsoft-standard-WSL2 (gcc)\n' > "$PROC_VER"
+CI_RUNNERS_DOCKER_DATA_ROOT="$T/docker-root"
+mkdir -p "$CI_RUNNERS_DOCKER_DATA_ROOT"
+mock_stat_fs 'ext2/ext3'
+mock_findmnt 'ext4'
+mock_docker
+run_installer --dry-run --bin-path "$PREBUILT"
+check "WSL2 6.18.33 + ext4 dry-run exits 0" rc_zero
+check "WSL2 6.18.33 + ext4 dry-run selects sysbox" out_has 'profile=sysbox'
+check "WSL2 6.18.33 + ext4 dry-run reports >= 6.3 reason" out_has '>= 6\.3'
+check "WSL2 6.18.33 + ext4 dry-run reports ext4 reason" out_has 'ext4'
+
+# 13b. WSL2 6.3.0 boundary + btrfs -> sysbox
+fresh
+mock_uname Linux 6.3.0-microsoft-standard-WSL2 x86_64
+printf 'Linux version 6.3.0-microsoft-standard-WSL2 (gcc)\n' > "$PROC_VER"
+CI_RUNNERS_DOCKER_DATA_ROOT="$T/docker-root"
+mkdir -p "$CI_RUNNERS_DOCKER_DATA_ROOT"
+mock_stat_fs 'btrfs'
+mock_findmnt 'btrfs'
+mock_docker
+run_installer --bin-path "$PREBUILT" --skip-compose
+check "WSL2 6.3.0 + btrfs exits 0" rc_zero
+check "WSL2 6.3.0 + btrfs selects sysbox" file_has "$HOME_DIR/.config/ci-runners/config.yaml" '^runtime_profile:[[:space:]]*sysbox$'
+
+# 13c. WSL2 6.3.0 boundary + zfs -> sysbox
+fresh
+mock_uname Linux 6.3.0-microsoft-standard-WSL2 x86_64
+printf 'Linux version 6.3.0-microsoft-standard-WSL2 (gcc)\n' > "$PROC_VER"
+CI_RUNNERS_DOCKER_DATA_ROOT="$T/docker-root"
+mkdir -p "$CI_RUNNERS_DOCKER_DATA_ROOT"
+mock_stat_fs 'zfs'
+mock_findmnt 'zfs'
+mock_docker
+run_installer --bin-path "$PREBUILT" --skip-compose
+check "WSL2 6.3.0 + zfs exits 0" rc_zero
+check "WSL2 6.3.0 + zfs selects sysbox" file_has "$HOME_DIR/.config/ci-runners/config.yaml" '^runtime_profile:[[:space:]]*sysbox$'
+
+# 13d. WSL2 6.6.87 + xfs (ftype=1) -> sysbox
+fresh
+mock_uname Linux 6.6.87.2-microsoft-standard-WSL2 x86_64
+printf 'Linux version 6.6.87.2-microsoft-standard-WSL2 (gcc)\n' > "$PROC_VER"
+CI_RUNNERS_DOCKER_DATA_ROOT="$T/docker-root"
+mkdir -p "$CI_RUNNERS_DOCKER_DATA_ROOT"
+mock_stat_fs 'xfs'
+mock_findmnt 'xfs'
+mock_xfs_info 1
+mock_docker
+run_installer --bin-path "$PREBUILT" --skip-compose
+check "WSL2 6.6.87 + xfs ftype=1 exits 0" rc_zero
+check "WSL2 6.6.87 + xfs ftype=1 selects sysbox" file_has "$HOME_DIR/.config/ci-runners/config.yaml" '^runtime_profile:[[:space:]]*sysbox$'
+
+# 13e. WSL2 6.2.9 + ext4 -> fallback kata-dragonball
+fresh
+mock_uname Linux 6.2.9-microsoft-standard-WSL2 x86_64
+printf 'Linux version 6.2.9-microsoft-standard-WSL2 (gcc)\n' > "$PROC_VER"
+CI_RUNNERS_DOCKER_DATA_ROOT="$T/docker-root"
+mkdir -p "$CI_RUNNERS_DOCKER_DATA_ROOT"
+mock_stat_fs 'ext2/ext3'
+mock_findmnt 'ext4'
+mock_docker
+run_installer --bin-path "$PREBUILT" --skip-compose
+check "WSL2 6.2.9 + ext4 exits 0" rc_zero
+check "WSL2 6.2.9 + ext4 falls back to kata-dragonball" file_has "$HOME_DIR/.config/ci-runners/config.yaml" '^runtime_profile:[[:space:]]*kata-dragonball$'
+
+# 13f. WSL2 6.6.87 + xfs (ftype=0) -> fallback kata-dragonball
+fresh
+mock_uname Linux 6.6.87.2-microsoft-standard-WSL2 x86_64
+printf 'Linux version 6.6.87.2-microsoft-standard-WSL2 (gcc)\n' > "$PROC_VER"
+CI_RUNNERS_DOCKER_DATA_ROOT="$T/docker-root"
+mkdir -p "$CI_RUNNERS_DOCKER_DATA_ROOT"
+mock_stat_fs 'xfs'
+mock_findmnt 'xfs'
+mock_xfs_info 0
+mock_docker
+run_installer --bin-path "$PREBUILT" --skip-compose
+check "WSL2 6.6.87 + xfs ftype=0 exits 0" rc_zero
+check "WSL2 6.6.87 + xfs ftype=0 falls back to kata-dragonball" file_has "$HOME_DIR/.config/ci-runners/config.yaml" '^runtime_profile:[[:space:]]*kata-dragonball$'
+
+# 13g. WSL2 6.18.33 + 9p -> fallback kata-dragonball
+fresh
+mock_uname Linux 6.18.33.2-microsoft-standard-WSL2 x86_64
+printf 'Linux version 6.18.33.2-microsoft-standard-WSL2 (gcc)\n' > "$PROC_VER"
+CI_RUNNERS_DOCKER_DATA_ROOT="$T/docker-root"
+mkdir -p "$CI_RUNNERS_DOCKER_DATA_ROOT"
+mock_stat_fs '9p'
+mock_findmnt '9p'
+mock_docker
+run_installer --bin-path "$PREBUILT" --skip-compose
+check "WSL2 6.18.33 + 9p exits 0" rc_zero
+check "WSL2 6.18.33 + 9p falls back to kata-dragonball" file_has "$HOME_DIR/.config/ci-runners/config.yaml" '^runtime_profile:[[:space:]]*kata-dragonball$'
+
+# 13h. WSL2 6.18.33 + drvfs -> fallback kata-dragonball
+fresh
+mock_uname Linux 6.18.33.2-microsoft-standard-WSL2 x86_64
+printf 'Linux version 6.18.33.2-microsoft-standard-WSL2 (gcc)\n' > "$PROC_VER"
+CI_RUNNERS_DOCKER_DATA_ROOT="$T/docker-root"
+mkdir -p "$CI_RUNNERS_DOCKER_DATA_ROOT"
+mock_stat_fs 'drvfs'
+mock_findmnt 'drvfs'
+mock_docker
+run_installer --bin-path "$PREBUILT" --skip-compose
+check "WSL2 6.18.33 + drvfs exits 0" rc_zero
+check "WSL2 6.18.33 + drvfs falls back to kata-dragonball" file_has "$HOME_DIR/.config/ci-runners/config.yaml" '^runtime_profile:[[:space:]]*kata-dragonball$'
+
+# 13i. Explicit --profile kata-dragonball override on WSL2 6.18.33 + ext4
+fresh
+mock_uname Linux 6.18.33.2-microsoft-standard-WSL2 x86_64
+printf 'Linux version 6.18.33.2-microsoft-standard-WSL2 (gcc)\n' > "$PROC_VER"
+CI_RUNNERS_DOCKER_DATA_ROOT="$T/docker-root"
+mkdir -p "$CI_RUNNERS_DOCKER_DATA_ROOT"
+mock_stat_fs 'ext2/ext3'
+mock_findmnt 'ext4'
+mock_docker
+run_installer --bin-path "$PREBUILT" --profile kata-dragonball --skip-compose
+check "WSL2 6.18.33 + ext4 explicit override exits 0" rc_zero
+check "WSL2 6.18.33 + ext4 explicit override writes kata-dragonball" file_has "$HOME_DIR/.config/ci-runners/config.yaml" '^runtime_profile:[[:space:]]*kata-dragonball$'
+check "WSL2 6.18.33 + ext4 explicit override runs setup --profile kata-dragonball" called '^ci-runners setup .*--profile[= ]kata-dragonball'
+
+# 13j. Existing config.yaml preservation on WSL2 6.18.33 + ext4
+fresh
+mock_uname Linux 6.18.33.2-microsoft-standard-WSL2 x86_64
+printf 'Linux version 6.18.33.2-microsoft-standard-WSL2 (gcc)\n' > "$PROC_VER"
+CI_RUNNERS_DOCKER_DATA_ROOT="$T/docker-root"
+mkdir -p "$CI_RUNNERS_DOCKER_DATA_ROOT" "$HOME_DIR/.config/ci-runners"
+printf 'host_tag: keep-wsl2\nruntime_profile: kata-dragonball\n' > "$HOME_DIR/.config/ci-runners/config.yaml"
+mock_stat_fs 'ext2/ext3'
+mock_findmnt 'ext4'
+mock_docker
+run_installer --bin-path "$PREBUILT" --skip-compose
+check "WSL2 6.18.33 + ext4 existing config exits 0" rc_zero
+check "WSL2 6.18.33 + ext4 preserves existing runtime_profile" file_has "$HOME_DIR/.config/ci-runners/config.yaml" '^runtime_profile:[[:space:]]*kata-dragonball$'
+check "WSL2 6.18.33 + ext4 preserves existing host_tag" file_has "$HOME_DIR/.config/ci-runners/config.yaml" '^host_tag: keep-wsl2$'
+check "WSL2 6.18.33 + ext4 runs setup with preserved profile" called '^ci-runners setup .*--profile[= ]kata-dragonball'
+
+# 13k. WSL_DISTRO_NAME env detection parity (kernel string lacks microsoft/wsl)
+fresh
+mock_uname Linux 6.18.33-generic x86_64
+printf 'Linux version 6.18.33-generic (gcc)\n' > "$PROC_VER"
+WSL_DISTRO_NAME="Ubuntu"
+CI_RUNNERS_DOCKER_DATA_ROOT="$T/docker-root"
+mkdir -p "$CI_RUNNERS_DOCKER_DATA_ROOT"
+mock_stat_fs 'ext2/ext3'
+mock_findmnt 'ext4'
+mock_docker
+run_installer --dry-run --bin-path "$PREBUILT"
+check "WSL_DISTRO_NAME ext4 dry-run exits 0" rc_zero
+check "WSL_DISTRO_NAME detects platform=wsl2" out_has 'platform=wsl2'
+check "WSL_DISTRO_NAME ext4 selects sysbox" out_has 'profile=sysbox'
+
+fresh
+mock_uname Linux 6.18.33-generic x86_64
+printf 'Linux version 6.18.33-generic (gcc)\n' > "$PROC_VER"
+WSL_DISTRO_NAME="Ubuntu"
+CI_RUNNERS_DOCKER_DATA_ROOT="$T/docker-root"
+mkdir -p "$CI_RUNNERS_DOCKER_DATA_ROOT"
+mock_stat_fs '9p'
+mock_findmnt '9p'
+mock_docker
+run_installer --dry-run --bin-path "$PREBUILT"
+check "WSL_DISTRO_NAME 9p dry-run exits 0" rc_zero
+check "WSL_DISTRO_NAME 9p detects platform=wsl2" out_has 'platform=wsl2'
+check "WSL_DISTRO_NAME 9p falls back to kata-dragonball" out_has 'profile=kata-dragonball'
+
+# ==============================================================================
+# 14. Safe --sysbox-deb <path> installation and rollback
+# ==============================================================================
+# 14a. --help documents --sysbox-deb and argument validation
+fresh
+mock_uname Linux 6.18.33.2-microsoft-standard-WSL2 x86_64
+run_installer --help
+check "--help documents --sysbox-deb" out_has '--sysbox-deb'
+
+run_installer --sysbox-deb
+check "missing --sysbox-deb value exits non-zero" rc_nonzero
+
+run_installer --sysbox-deb "$T/missing-sysbox.deb"
+check "non-existent --sysbox-deb exits non-zero" rc_nonzero
+
+fresh
+mock_uname Darwin 24.0.0 arm64
+mock_sysctl "Apple M3 Pro" 1
+DEB_FILE="$T/sysbox-ce.deb"
+printf 'fake-deb\n' > "$DEB_FILE"
+run_installer --bin-path "$PREBUILT" --sysbox-deb "$DEB_FILE"
+check "--sysbox-deb on darwin exits non-zero" rc_nonzero
+
+fresh
+mock_uname Linux 6.18.33.2-microsoft-standard-WSL2 x86_64
+printf 'Linux version 6.18.33.2-microsoft-standard-WSL2 (gcc)\n' > "$PROC_VER"
+CI_RUNNERS_DOCKER_DATA_ROOT="$T/docker-root"
+mkdir -p "$CI_RUNNERS_DOCKER_DATA_ROOT"
+mock_stat_fs 'ext2/ext3'
+mock_findmnt 'ext4'
+DEB_FILE="$T/sysbox-ce.deb"
+printf 'fake-deb\n' > "$DEB_FILE"
+run_installer --bin-path "$PREBUILT" --profile kata-dragonball --sysbox-deb "$DEB_FILE" --skip-compose
+check "--sysbox-deb with kata-dragonball exits non-zero" rc_nonzero
+
+# 14b. --sysbox-deb --dry-run has zero side effects
+fresh
+mock_uname Linux 6.18.33.2-microsoft-standard-WSL2 x86_64
+printf 'Linux version 6.18.33.2-microsoft-standard-WSL2 (gcc)\n' > "$PROC_VER"
+CI_RUNNERS_DOCKER_DATA_ROOT="$T/docker-root"
+mkdir -p "$CI_RUNNERS_DOCKER_DATA_ROOT"
+mock_stat_fs 'ext2/ext3'
+mock_findmnt 'ext4'
+mock_sudo
+mock_systemctl 1 1 1
+mock_dpkg sysbox-ce 0 0 0
+mock_dpkg_deb sysbox-ce
+mock_docker
+DEB_FILE="$T/sysbox-ce.deb"
+printf 'fake-deb\n' > "$DEB_FILE"
+run_installer --dry-run --bin-path "$PREBUILT" --sysbox-deb "$DEB_FILE"
+check "--sysbox-deb --dry-run exits 0" rc_zero
+check "--sysbox-deb --dry-run does not call dpkg" not_called '^dpkg '
+check "--sysbox-deb --dry-run does not call systemctl" not_called '^systemctl '
+check "--sysbox-deb --dry-run does not call ci-runners setup" not_called '^ci-runners setup'
+
+# 14c. Happy path ordering and never calling docker rm
+fresh
+mock_uname Linux 6.18.33.2-microsoft-standard-WSL2 x86_64
+printf 'Linux version 6.18.33.2-microsoft-standard-WSL2 (gcc)\n' > "$PROC_VER"
+CI_RUNNERS_DOCKER_DATA_ROOT="$T/docker-root"
+CI_RUNNERS_DOCKER_DAEMON_JSON="$T/daemon.json"
+mkdir -p "$CI_RUNNERS_DOCKER_DATA_ROOT"
+printf '{"log-driver":"json-file"}\n' > "$CI_RUNNERS_DOCKER_DAEMON_JSON"
+mock_stat_fs 'ext2/ext3'
+mock_findmnt 'ext4'
+mock_sudo
+mock_systemctl 1 1 1
+mock_dpkg sysbox-ce 0 0 0
+mock_dpkg_deb sysbox-ce
+mock_docker
+DEB_FILE="$T/sysbox-ce.deb"
+printf 'fake-deb\n' > "$DEB_FILE"
+run_installer --bin-path "$PREBUILT" --sysbox-deb "$DEB_FILE" --skip-compose
+check "--sysbox-deb happy path exits 0" rc_zero
+check "--sysbox-deb unpacks before stopping docker.socket" called_before '^dpkg --unpack ' '^systemctl stop docker\.socket'
+check "--sysbox-deb stops docker.socket before docker.service" called_before '^systemctl stop docker\.socket' '^systemctl stop docker\.service'
+check "--sysbox-deb stops docker.service before dpkg --configure -a" called_before '^systemctl stop docker\.service' '^dpkg --configure -a'
+check "--sysbox-deb runs dpkg --configure -a before starting docker.socket" called_before '^dpkg --configure -a' '^systemctl start docker\.socket'
+check "--sysbox-deb starts docker.socket before docker.service" called_before '^systemctl start docker\.socket' '^systemctl start docker\.service'
+check "--sysbox-deb starts docker.service before ci-runners setup --profile sysbox" called_before '^systemctl start docker\.service' '^ci-runners setup .*--profile[= ]sysbox'
+check "--sysbox-deb never calls docker rm" not_called '^docker rm'
+
+# 14d. Failure before stop: dpkg --unpack fails -> Docker never stopped
+fresh
+mock_uname Linux 6.18.33.2-microsoft-standard-WSL2 x86_64
+printf 'Linux version 6.18.33.2-microsoft-standard-WSL2 (gcc)\n' > "$PROC_VER"
+CI_RUNNERS_DOCKER_DATA_ROOT="$T/docker-root"
+CI_RUNNERS_DOCKER_DAEMON_JSON="$T/daemon.json"
+mkdir -p "$CI_RUNNERS_DOCKER_DATA_ROOT"
+printf '{"log-driver":"json-file"}\n' > "$CI_RUNNERS_DOCKER_DAEMON_JSON"
+mock_stat_fs 'ext2/ext3'
+mock_findmnt 'ext4'
+mock_sudo
+mock_systemctl 1 1 1
+mock_dpkg sysbox-ce 0 1 0
+mock_dpkg_deb sysbox-ce
+mock_docker
+DEB_FILE="$T/sysbox-ce.deb"
+printf 'fake-deb\n' > "$DEB_FILE"
+run_installer --bin-path "$PREBUILT" --sysbox-deb "$DEB_FILE" --skip-compose
+check "--sysbox-deb unpack failure exits non-zero" rc_nonzero
+check "--sysbox-deb unpack failure called dpkg --unpack" called '^dpkg --unpack '
+check "--sysbox-deb unpack failure never stops docker" not_called '^systemctl stop'
+check "--sysbox-deb unpack failure never runs dpkg --configure" not_called '^dpkg --configure'
+check "--sysbox-deb unpack failure never runs ci-runners setup" not_called '^ci-runners setup'
+
+# 14e. Rollback on dpkg --configure -a failure (fresh install): remove pkg, restore daemon.json, restart active Docker
+fresh
+mock_uname Linux 6.18.33.2-microsoft-standard-WSL2 x86_64
+printf 'Linux version 6.18.33.2-microsoft-standard-WSL2 (gcc)\n' > "$PROC_VER"
+CI_RUNNERS_DOCKER_DATA_ROOT="$T/docker-root"
+CI_RUNNERS_DOCKER_DAEMON_JSON="$T/daemon.json"
+mkdir -p "$CI_RUNNERS_DOCKER_DATA_ROOT"
+printf '{"log-driver":"json-file","marker":"before"}\n' > "$CI_RUNNERS_DOCKER_DAEMON_JSON"
+mock_stat_fs 'ext2/ext3'
+mock_findmnt 'ext4'
+mock_sudo
+mock_systemctl 1 1 1
+mock_dpkg sysbox-ce-custom 0 0 1 "$CI_RUNNERS_DOCKER_DAEMON_JSON"
+mock_dpkg_deb sysbox-ce-custom
+mock_docker
+DEB_FILE="$T/sysbox-ce.deb"
+printf 'fake-deb\n' > "$DEB_FILE"
+run_installer --bin-path "$PREBUILT" --sysbox-deb "$DEB_FILE" --skip-compose
+check "--sysbox-deb fresh configure failure exits non-zero" rc_nonzero
+check "--sysbox-deb fresh configure failure removes dpkg-deb package name" called '^dpkg (--remove|-r) sysbox-ce-custom$'
+check "--sysbox-deb fresh configure failure restores daemon.json" file_has "$CI_RUNNERS_DOCKER_DAEMON_JSON" '"marker":"before"'
+check "--sysbox-deb fresh configure failure removes sysbox-runc mutation" file_lacks "$CI_RUNNERS_DOCKER_DAEMON_JSON" 'sysbox-runc'
+check "--sysbox-deb fresh configure failure restarts docker.socket" called '^systemctl start docker\.socket'
+check "--sysbox-deb fresh configure failure restarts docker.service" called '^systemctl start docker\.service'
+
+# 14f. Rollback on dpkg --configure -a failure (upgrade): skip --remove and restart active Docker
+fresh
+mock_uname Linux 6.18.33.2-microsoft-standard-WSL2 x86_64
+printf 'Linux version 6.18.33.2-microsoft-standard-WSL2 (gcc)\n' > "$PROC_VER"
+CI_RUNNERS_DOCKER_DATA_ROOT="$T/docker-root"
+CI_RUNNERS_DOCKER_DAEMON_JSON="$T/daemon.json"
+mkdir -p "$CI_RUNNERS_DOCKER_DATA_ROOT"
+printf '{"log-driver":"json-file","marker":"before"}\n' > "$CI_RUNNERS_DOCKER_DAEMON_JSON"
+mock_stat_fs 'ext2/ext3'
+mock_findmnt 'ext4'
+mock_sudo
+mock_systemctl 1 1 1
+mock_dpkg sysbox-ce 1 0 1 "$CI_RUNNERS_DOCKER_DAEMON_JSON"
+mock_dpkg_deb sysbox-ce
+mock_docker
+DEB_FILE="$T/sysbox-ce.deb"
+printf 'fake-deb\n' > "$DEB_FILE"
+run_installer --bin-path "$PREBUILT" --sysbox-deb "$DEB_FILE" --skip-compose
+check "--sysbox-deb upgrade configure failure exits non-zero" rc_nonzero
+check "--sysbox-deb upgrade configure failure skips dpkg --remove" not_called '^dpkg (--remove|-r|--purge|-P) '
+check "--sysbox-deb upgrade configure failure restarts docker.socket" called '^systemctl start docker\.socket'
+check "--sysbox-deb upgrade configure failure restarts docker.service" called '^systemctl start docker\.service'
+
+# 14g. Rollback on dpkg --configure -a failure (previously-stopped Docker stays stopped)
+fresh
+mock_uname Linux 6.18.33.2-microsoft-standard-WSL2 x86_64
+printf 'Linux version 6.18.33.2-microsoft-standard-WSL2 (gcc)\n' > "$PROC_VER"
+CI_RUNNERS_DOCKER_DATA_ROOT="$T/docker-root"
+CI_RUNNERS_DOCKER_DAEMON_JSON="$T/daemon.json"
+mkdir -p "$CI_RUNNERS_DOCKER_DATA_ROOT"
+printf '{"log-driver":"json-file","marker":"before"}\n' > "$CI_RUNNERS_DOCKER_DAEMON_JSON"
+mock_stat_fs 'ext2/ext3'
+mock_findmnt 'ext4'
+mock_sudo
+mock_systemctl 1 0 0
+mock_dpkg sysbox-ce 0 0 1 "$CI_RUNNERS_DOCKER_DAEMON_JSON"
+mock_dpkg_deb sysbox-ce
+mock_docker
+DEB_FILE="$T/sysbox-ce.deb"
+printf 'fake-deb\n' > "$DEB_FILE"
+run_installer --bin-path "$PREBUILT" --sysbox-deb "$DEB_FILE" --skip-compose
+check "--sysbox-deb stopped-docker configure failure exits non-zero" rc_nonzero
+check "--sysbox-deb stopped-docker stays stopped (socket)" not_called '^systemctl start docker\.socket'
+check "--sysbox-deb stopped-docker stays stopped (service)" not_called '^systemctl start docker\.service'
+
+# 14h. Non-systemd host fails fast before --unpack with /etc/wsl.conf guidance
+fresh
+mock_uname Linux 6.18.33.2-microsoft-standard-WSL2 x86_64
+printf 'Linux version 6.18.33.2-microsoft-standard-WSL2 (gcc)\n' > "$PROC_VER"
+CI_RUNNERS_DOCKER_DATA_ROOT="$T/docker-root"
+mkdir -p "$CI_RUNNERS_DOCKER_DATA_ROOT"
+mock_stat_fs 'ext2/ext3'
+mock_findmnt 'ext4'
+mock_sudo
+mock_systemctl 0 0 0
+mock_dpkg sysbox-ce 0 0 0
+mock_dpkg_deb sysbox-ce
+mock_docker
+DEB_FILE="$T/sysbox-ce.deb"
+printf 'fake-deb\n' > "$DEB_FILE"
+run_installer --bin-path "$PREBUILT" --sysbox-deb "$DEB_FILE" --skip-compose
+check "--sysbox-deb non-systemd exits non-zero" rc_nonzero
+check "--sysbox-deb non-systemd fails before dpkg --unpack" not_called '^dpkg --unpack'
+check "--sysbox-deb non-systemd prints /etc/wsl.conf guidance" out_has '/etc/wsl\.conf'
 
 printf '\npassed: %d, failed: %d\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]
