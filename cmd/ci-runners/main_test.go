@@ -39,11 +39,11 @@ func (c *cliTestController) Snapshot() daemon.StatusSnapshot {
 	return c.snapshot.Clone()
 }
 
-func (c *cliTestController) Pause() error {
+func (c *cliTestController) Pause() (time.Time, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.snapshot.Paused = true
-	return nil
+	return time.Now().UTC(), nil
 }
 
 func (c *cliTestController) Resume() error {

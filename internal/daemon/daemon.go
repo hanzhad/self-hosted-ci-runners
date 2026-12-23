@@ -21,7 +21,16 @@ import (
 	"github.com/hanzhad/self-hosted-ci-runners/internal/profiles"
 	"github.com/hanzhad/self-hosted-ci-runners/internal/scheduler"
 	"github.com/hanzhad/self-hosted-ci-runners/internal/vm"
+	"gopkg.in/yaml.v3"
 )
+
+// ReloadableTokenProvider wraps auth.ReloadableTokenProvider for package callers.
+type ReloadableTokenProvider = auth.ReloadableTokenProvider
+
+// NewReloadableTokenProvider returns a thread-safe swappable TokenProvider.
+func NewReloadableTokenProvider(initial auth.TokenProvider) *ReloadableTokenProvider {
+	return auth.NewReloadableTokenProvider(initial)
+}
 
 // Option configures optional Daemon dependencies.
 type Option func(*Daemon)
@@ -74,11 +83,23 @@ func WithBuildInfo(version, commit string) Option {
 	}
 }
 
-// WithRunnerImage overrides the Docker image passed to DockerClient.RunPod.
+// WithRunnerImage pins the Docker image passed to DockerClient.RunPod,
+// overriding config.yaml runner_image reloads for the lifetime of the process.
 func WithRunnerImage(image string) Option {
 	return func(d *Daemon) {
 		if strings.TrimSpace(image) != "" {
 			d.runnerImage = strings.TrimSpace(image)
+			d.runnerImagePinned = true
+		}
+	}
+}
+
+// WithTokenProviderReloader configures a callback invoked when cfg.Forge changes
+// during config.yaml hot-reload to rebuild and atomically swap a ReloadableTokenProvider.
+func WithTokenProviderReloader(fn func(config.Config) (auth.TokenProvider, error)) Option {
+	return func(d *Daemon) {
+		if fn != nil {
+			d.tokenProviderReloader = fn
 		}
 	}
 }
@@ -193,6 +214,9 @@ type Daemon struct {
 	version                string
 	commit                 string
 	runnerImage            string
+	runnerImagePinned      bool
+	tokenProviderReloader  func(config.Config) (auth.TokenProvider, error)
+	wakeCh                 chan struct{}
 	runtimeProfile         config.RuntimeProfile
 	podNet                 PodNetworkManager
 	gitSeed                GitSeedManager
@@ -252,6 +276,7 @@ func NewDaemon(
 		version:             "dev",
 		commit:              "unknown",
 		runnerImage:            DefaultRunnerImage,
+		wakeCh:                 make(chan struct{}, 1),
 		runtimeProfile:         cfg.EffectiveRuntimeProfile(),
 		registryCapInterval:    DefaultRegistryCapInterval,
 		hostCachePruneInterval: DefaultHostCachePruneInterval,
@@ -264,6 +289,9 @@ func NewDaemon(
 	}
 	for _, opt := range opts {
 		opt(d)
+	}
+	if !d.runnerImagePinned && strings.TrimSpace(cfg.RunnerImage) != "" {
+		d.runnerImage = strings.TrimSpace(cfg.RunnerImage)
 	}
 	if d.sysinfo == nil {
 		d.sysinfo = NewSysInfoReader(cfg, d.logf)
@@ -292,8 +320,25 @@ func NewDaemon(
 	if err != nil {
 		return nil, fmt.Errorf("check pause file %q: %w", cfg.Paths.PauseFile, err)
 	}
+	ownerTokens := make([]auth.OwnerTokenMeta, 0)
+	locked := true
+	if d.tokens != nil {
+		owners, listErr := d.tokens.ListOwners()
+		if listErr != nil {
+			if !errors.Is(listErr, os.ErrNotExist) {
+				d.logf("cannot list owner tokens: %v", listErr)
+			}
+		} else if len(owners) > 0 {
+			ownerTokens = owners
+			locked = false
+		}
+	}
+	waiting := "starting"
 	d.paused = paused
 	d.status = newEmptyStatusSnapshot(cfg, d.now(), paused, d.version, d.commit)
+	d.status.Locked = locked
+	d.status.OwnerTokens = ownerTokens
+	d.status.Waiting = &waiting
 	return d, nil
 }
 
@@ -321,20 +366,27 @@ func (d *Daemon) Paused() bool {
 	return d.paused
 }
 
-// Pause persists Config.Paths.PauseFile (0600) and stops new runner spawns while
-// continuing active pod monitoring and reaping.
-func (d *Daemon) Pause() error {
+// Pause persists Config.Paths.PauseFile (0600), signals the run loop to wake,
+// and stops new runner spawns while continuing active pod monitoring and reaping.
+func (d *Daemon) Pause() (time.Time, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
 	if pauseFile := strings.TrimSpace(d.cfg.Paths.PauseFile); pauseFile != "" {
 		if err := writePauseFile0600(pauseFile); err != nil {
-			return err
+			return time.Time{}, err
 		}
 	}
+	pausedAt := d.now().UTC()
 	d.paused = true
 	d.status.Paused = true
-	return nil
+	if d.wakeCh != nil {
+		select {
+		case d.wakeCh <- struct{}{}:
+		default:
+		}
+	}
+	return pausedAt, nil
 }
 
 // Resume removes Config.Paths.PauseFile and allows new runner spawns.
@@ -410,6 +462,8 @@ func (d *Daemon) Run(ctx context.Context) error {
 		case <-ctx.Done():
 			timer.Stop()
 			return ctx.Err()
+		case <-d.wakeCh:
+			timer.Stop()
 		case <-timer.C:
 		}
 	}
@@ -476,6 +530,58 @@ func (d *Daemon) RunOnce(ctx context.Context) (time.Duration, error) {
 		d.setSnapshot(snap)
 		return d.NextPollInterval(0, 0, now), err
 	}
+
+	earlyUsedSlots := make(map[config.SlotClass]int, 3)
+	earlyPoolMemUsed := 0
+	earlyPoolCPUsUsed := 0
+	earlyPods := make([]PodStatus, 0, len(activePods))
+	for _, pod := range activePods {
+		earlyUsedSlots[pod.SlotClass]++
+		if spec, ok := tickCfg.SlotSpecFor(pod.SlotClass); ok {
+			earlyPoolMemUsed += spec.MemoryMiB
+			earlyPoolCPUsUsed += spec.CPUs
+		}
+		jobClass := pod.JobClass
+		if jobClass == "" {
+			jobClass = pod.SlotClass
+		}
+		earlyPods = append(earlyPods, PodStatus{
+			Name:           pod.Name,
+			Repo:           pod.Repo,
+			SlotClass:      pod.SlotClass,
+			JobClass:       jobClass,
+			MaxBusySeconds: int(tickCfg.MaxBusyFor(jobClass).Seconds()),
+			CreatedAt:      pod.CreatedAt.UTC(),
+		})
+	}
+	var earlyWaiting *string
+	if paused {
+		w := "paused"
+		earlyWaiting = &w
+	}
+	d.setSnapshot(StatusSnapshot{
+		Schema:            StatusSchemaVersion,
+		TS:                now,
+		Locked:            locked,
+		Paused:            paused,
+		Commit:            d.commit,
+		Version:           d.version,
+		OwnerTokens:       ownerTokens,
+		Slots:             buildSlotsStatus(tickCfg, earlyUsedSlots),
+		Pool:              buildPoolStatus(tickCfg, earlyPoolMemUsed, earlyPoolCPUsUsed),
+		Pods:              earlyPods,
+		Queue:             make([]QueueItemStatus, 0),
+		NonLocalQueued:    0,
+		RateLimit:         normalizeRateLimits(d.forge.RateLimits()),
+		MemoryAvailableMB: metrics.MemoryAvailMB,
+		MemoryFloorMB:     metrics.MemoryFloorMB,
+		Load:              metrics.LoadAvg1m,
+		LoadCeiling:       metrics.LoadCeiling,
+		CacheBytes:        d.cachedHostBytes(),
+		CacheMaxBytes:     tickCfg.CacheMaxBytes(),
+		Waiting:           earlyWaiting,
+		Repos:             make([]RepoStatus, 0),
+	})
 
 	d.recordCompletedPodProfiles(ctx, activePods, now)
 
@@ -680,7 +786,7 @@ func (d *Daemon) RunOnce(ctx context.Context) (time.Duration, error) {
 
 		spec := RunPodSpec{
 			Name:           sp.RunnerName,
-			Image:          d.runnerImage,
+			Image:          d.effectiveRunnerImage(),
 			RuntimeProfile: d.runtimeProfile,
 			JITConfig:      jit,
 			Repo:           sp.Repo,
@@ -734,6 +840,27 @@ func (d *Daemon) RunOnce(ctx context.Context) (time.Duration, error) {
 			}
 			preparedSeed = true
 			spec.ScratchDir = scratchDir
+		}
+
+		if d.Paused() {
+			if preparedSeed && d.gitSeed != nil {
+				if cleanErr := d.gitSeed.Cleanup(sp.RunnerName); cleanErr != nil {
+					d.logf("%s: rollback scratch dir for %s failed: %v", sp.Repo, sp.RunnerName, cleanErr)
+				}
+			}
+			if allocatedNet != "" && d.podNet != nil {
+				if relErr := d.podNet.Release(ctx, allocatedNet); relErr != nil {
+					d.logf("%s: rollback pod network %s failed: %v", sp.Repo, allocatedNet, relErr)
+				}
+			}
+			for _, rem := range plan.Spawns[i:] {
+				d.planner.ClearIssued(rem.JobID)
+			}
+			paused = true
+			if plan.Waiting == "" {
+				plan.Waiting = "paused"
+			}
+			break
 		}
 
 		runErr := d.docker.RunPod(ctx, spec)
@@ -990,6 +1117,15 @@ func (d *Daemon) NextPollInterval(activePodsCount, localQueuedCount int, now tim
 	return interval
 }
 
+func (d *Daemon) effectiveRunnerImage() string {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	if strings.TrimSpace(d.runnerImage) != "" {
+		return strings.TrimSpace(d.runnerImage)
+	}
+	return DefaultRunnerImage
+}
+
 func (d *Daemon) currentConfig() config.Config {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
@@ -1051,9 +1187,36 @@ func (d *Daemon) maybeReloadConfig() {
 	d.mu.Lock()
 	prevCfg := d.cfg
 	mergedCfg := mergeReloadedConfig(prevCfg, newCfg)
+	forgeChanged := !forgeConfigEqual(prevCfg.Forge, mergedCfg.Forge)
 	changedRuntime := !runtimeConfigEqual(prevCfg, mergedCfg)
+	if d.tokenProviderReloader != nil && forgeChanged {
+		// Keep previous Forge until the token provider reload succeeds.
+		mergedCfg.Forge = cloneForgeConfig(prevCfg.Forge)
+	}
 	d.cfg = mergedCfg
+	if !d.runnerImagePinned {
+		if img := strings.TrimSpace(mergedCfg.RunnerImage); img != "" {
+			d.runnerImage = img
+		} else {
+			d.runnerImage = DefaultRunnerImage
+		}
+	}
 	d.mu.Unlock()
+
+	if d.tokenProviderReloader != nil && forgeChanged {
+		candidateCfg := cloneConfig(mergedCfg)
+		candidateCfg.Forge = cloneForgeConfig(newCfg.Forge)
+		nextProvider, relErr := d.tokenProviderReloader(candidateCfg)
+		if relErr != nil {
+			d.logf("config reload warning: forge token provider reload failed (keeping active provider): %v", relErr)
+		} else if rp, ok := d.tokens.(*auth.ReloadableTokenProvider); ok {
+			rp.Replace(nextProvider)
+			d.mu.Lock()
+			d.cfg.Forge = cloneForgeConfig(newCfg.Forge)
+			d.mu.Unlock()
+			mergedCfg.Forge = cloneForgeConfig(newCfg.Forge)
+		}
+	}
 
 	if d.hostCache != nil {
 		d.hostCache.SetMaxBytes(mergedCfg.CacheMaxBytes())
@@ -1080,6 +1243,38 @@ func cloneVMConfig(vmCfg config.VMConfig) config.VMConfig {
 	return out
 }
 
+func cloneYAMLNode(n yaml.Node) yaml.Node {
+	out := n
+	if n.Content != nil {
+		out.Content = make([]*yaml.Node, len(n.Content))
+		for i, child := range n.Content {
+			if child != nil {
+				cp := cloneYAMLNode(*child)
+				out.Content[i] = &cp
+			}
+		}
+	}
+	return out
+}
+
+func cloneForgeConfig(in map[string]yaml.Node) map[string]yaml.Node {
+	if in == nil {
+		return nil
+	}
+	out := make(map[string]yaml.Node, len(in))
+	for k, v := range in {
+		out[k] = cloneYAMLNode(v)
+	}
+	return out
+}
+
+func forgeConfigEqual(a, b map[string]yaml.Node) bool {
+	if len(a) == 0 && len(b) == 0 {
+		return true
+	}
+	return reflect.DeepEqual(a, b)
+}
+
 func cloneConfig(cfg config.Config) config.Config {
 	out := cfg
 	out.VM = cloneVMConfig(cfg.VM)
@@ -1091,6 +1286,9 @@ func cloneConfig(cfg config.Config) config.Config {
 	}
 	if cfg.LabelAliases != nil {
 		out.LabelAliases = maps.Clone(cfg.LabelAliases)
+	}
+	if cfg.Forge != nil {
+		out.Forge = cloneForgeConfig(cfg.Forge)
 	}
 	return out
 }
@@ -1116,6 +1314,8 @@ func mergeReloadedConfig(base, reloaded config.Config) config.Config {
 	out.ColdQuietTicks = reloaded.ColdQuietTicks
 	out.MegaDrainWarnSeconds = reloaded.MegaDrainWarnSeconds
 	out.MaxBusySeconds = reloaded.MaxBusySeconds
+	out.RunnerImage = reloaded.RunnerImage
+	out.Forge = cloneForgeConfig(reloaded.Forge)
 	return out
 }
 
@@ -1157,7 +1357,9 @@ func runtimeConfigEqual(a, b config.Config) bool {
 		a.ClaimDelaySeconds == b.ClaimDelaySeconds &&
 		a.ColdQuietTicks == b.ColdQuietTicks &&
 		a.MegaDrainWarnSeconds == b.MegaDrainWarnSeconds &&
-		a.MaxBusySeconds == b.MaxBusySeconds
+		a.MaxBusySeconds == b.MaxBusySeconds &&
+		a.RunnerImage == b.RunnerImage &&
+		forgeConfigEqual(a.Forge, b.Forge)
 }
 
 func (d *Daemon) cachedHostBytes() int64 {
