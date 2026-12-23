@@ -246,7 +246,7 @@ func Probe(ctx context.Context, opts Options) ProbeReport {
 
 	const dockerSock = "/var/run/docker.sock"
 	dockerProbe := DockerProbe{SocketPath: dockerSock}
-	if err := fsys.OpenRW(dockerSock); err != nil {
+	if err := probeUnixSocket(fsys, dockerSock); err != nil {
 		dockerProbe.Err = err.Error()
 	} else {
 		dockerProbe.SocketOK = true

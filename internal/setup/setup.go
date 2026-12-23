@@ -6,10 +6,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"runtime"
 	"strings"
+	"time"
 
 	"github.com/hanzhad/self-hosted-ci-runners/internal/config"
 	"github.com/hanzhad/self-hosted-ci-runners/internal/network"
@@ -284,17 +286,9 @@ func Run(ctx context.Context, opts Options) Report {
 	}
 	wslActive := isWSL()
 	if profile == "" {
-		if wslActive {
-			kernel := ProbeKernel(ctx, fsys, runCmd, kernelReleasePath)
-			dockerFS := ProbeDockerFS(ctx, fsys, runCmd, daemonJSONPath, opts.DockerDataRoot)
-			if kernel.MeetsSysbox && dockerFS.Supported {
-				profile = config.RuntimeSysbox
-			} else {
-				profile = config.RuntimeKataDragonball
-			}
-		} else {
-			profile = config.RuntimeKataDragonball
-		}
+		kernel := ProbeKernel(ctx, fsys, runCmd, kernelReleasePath)
+		dockerFS := ProbeDockerFS(ctx, fsys, runCmd, daemonJSONPath, opts.DockerDataRoot)
+		profile, _ = RecommendLinuxProfile(kernel, dockerFS, wslActive)
 	}
 	usesDirectEgress := opts.Config != nil && opts.Config.UsesDirectEgress()
 
@@ -368,6 +362,17 @@ func runContainerModeChecks(fsys FS, ci ContainerInfo) Report {
 	return rep
 }
 
+func probeUnixSocket(fsys FS, sockPath string) error {
+	if _, isOS := fsys.(osFS); isOS {
+		conn, err := net.DialTimeout("unix", sockPath, 2*time.Second)
+		if err != nil {
+			return err
+		}
+		return conn.Close()
+	}
+	return fsys.OpenRW(sockPath)
+}
+
 func checkDockerSocket(fsys FS) CheckResult {
 	const name = "docker_socket"
 	const sockPath = "/var/run/docker.sock"
@@ -379,7 +384,7 @@ func checkDockerSocket(fsys FS) CheckResult {
 			Remediation: "Mount /var/run/docker.sock into the container and set DOCKER_GID to the host docker group ID.",
 		}
 	}
-	if err := fsys.OpenRW(sockPath); err != nil {
+	if err := probeUnixSocket(fsys, sockPath); err != nil {
 		return CheckResult{
 			Name:        name,
 			Status:      StatusFail,
