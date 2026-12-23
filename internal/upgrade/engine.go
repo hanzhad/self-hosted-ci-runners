@@ -1,0 +1,446 @@
+package upgrade
+
+import (
+	"cmp"
+	"context"
+	"encoding/json"
+	"fmt"
+	"net"
+	"net/http"
+	"slices"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/hanzhad/self-hosted-ci-runners/internal/daemon"
+)
+
+func ParseContainerInspect(raw []byte) (ContainerSpec, error) {
+	var arr []struct {
+		ID, Name, Image string
+		Config          struct {
+			Image, User          string
+			Cmd, Entrypoint, Env []string
+			Labels               map[string]string
+		}
+		HostConfig struct {
+			RestartPolicy                                      struct{ Name string }
+			Privileged, ReadonlyRootfs                         bool
+			CapAdd, CapDrop, SecurityOpt, GroupAdd, ExtraHosts []string
+			Tmpfs                                              map[string]string
+		}
+		Mounts          []MountSpec
+		NetworkSettings struct {
+			Networks map[string]struct {
+				IPAddress  string
+				IPAMConfig *struct{ IPv4Address string }
+				Aliases    []string
+			}
+		}
+		State struct{ Running, Restarting bool }
+	}
+	if err := json.Unmarshal(raw, &arr); err != nil || len(arr) == 0 {
+		return ContainerSpec{}, fmt.Errorf("parse docker inspect: %v (len=%d)", err, len(arr))
+	}
+	r, cfg, hc := arr[0], arr[0].Config, arr[0].HostConfig
+	spec := ContainerSpec{ID: r.ID, Name: strings.TrimPrefix(r.Name, "/"), Image: r.Image, ConfigImage: cfg.Image, Entrypoint: cfg.Entrypoint, Cmd: cfg.Cmd, User: cfg.User, Env: cfg.Env, Labels: cfg.Labels, RestartPolicy: hc.RestartPolicy.Name, Privileged: hc.Privileged, ReadonlyRootfs: hc.ReadonlyRootfs, CapAdd: hc.CapAdd, CapDrop: hc.CapDrop, SecurityOpt: hc.SecurityOpt, GroupAdd: hc.GroupAdd, Tmpfs: hc.Tmpfs, ExtraHosts: hc.ExtraHosts, Mounts: r.Mounts, Running: r.State.Running, Restarting: r.State.Restarting}
+	if _, ps, err := net.SplitHostPort(parseFlagValue(cfg.Cmd, "--control-addr")); err == nil {
+		spec.ControlPort, _ = strconv.Atoi(ps)
+	}
+	for _, n := range sortedKeys(r.NetworkSettings.Networks) {
+		nv, sip := r.NetworkSettings.Networks[n], ""
+		if nv.IPAMConfig != nil {
+			sip = nv.IPAMConfig.IPv4Address
+		}
+		spec.Networks = append(spec.Networks, NetworkSpec{n, nv.IPAddress, sip, nv.Aliases})
+	}
+	return spec, nil
+}
+func parseFlagValue(args []string, flag string) string {
+	for i := range args {
+		if args[i] == flag && i+1 < len(args) {
+			return args[i+1]
+		}
+		if v, ok := strings.CutPrefix(args[i], flag+"="); ok {
+			return v
+		}
+	}
+	return ""
+}
+func (s ContainerSpec) ControlNetwork() (string, bool) {
+	for _, n := range s.Networks {
+		if strings.Contains(n.Name, "ctrl") {
+			return n.Name, true
+		}
+	}
+	if len(s.Networks) > 0 {
+		return s.Networks[0].Name, true
+	}
+	return "", false
+}
+func (s ContainerSpec) FindMount(dest string) (MountSpec, bool) {
+	for _, m := range s.Mounts {
+		if m.Destination == dest {
+			return m, true
+		}
+	}
+	return MountSpec{}, false
+}
+func PreflightRuntimeMount(spec ContainerSpec, inContainer, allowPATWipe bool, verify VerifyTmpfsFunc) error {
+	mnt, ok := spec.FindMount(RuntimeMountPath)
+	if !ok {
+		return fmt.Errorf("missing %s mount", RuntimeMountPath)
+	}
+	if mnt.Type == "tmpfs" {
+		if allowPATWipe {
+			return nil
+		}
+		return fmt.Errorf("%s uses anonymous tmpfs; run `sudo ci-runners setup --install-runtime-dir` or pass --allow-pat-wipe", RuntimeMountPath)
+	}
+	if mnt.Type != "bind" || verify == nil {
+		return fmt.Errorf("invalid runtime mount %q or nil verifier", mnt.Type)
+	}
+	if err := verify(map[bool]string{true: RuntimeMountPath, false: mnt.Source}[inContainer], RuntimeUID, RuntimeGID); err != nil {
+		return fmt.Errorf("verify runtime tmpfs: %w", err)
+	}
+	return nil
+}
+func ResolveRunnerImage(cmd []string, configImage string, env map[string]string, defaultImage, version string) RunnerImageResolution {
+	res := func(src, img string, warn bool) RunnerImageResolution {
+		var w []string
+		if warn && version != "" {
+			w = []string{fmt.Sprintf("%s runner image (%s) overrides --version %s", src, img, version)}
+		}
+		return RunnerImageResolution{img, src, w}
+	}
+	if v := parseFlagValue(cmd, "--runner-image"); v != "" {
+		return res("flag", v, true)
+	}
+	if configImage != "" {
+		return res("config", configImage, true)
+	}
+	if v := env["CI_RUNNER_IMAGE"]; v != "" {
+		return res("env", v, false)
+	}
+	return res("default", defaultImage, false)
+}
+func appendMountsAndLabels(args []string, mounts []MountSpec, labels map[string]string) []string {
+	for _, m := range mounts {
+		if m.Type == "bind" {
+			args = append(args, "-v", m.Source+":"+m.Destination+":"+map[bool]string{true: "rw", false: "ro"}[m.RW])
+		} else if m.Type != "" {
+			s := "type=" + m.Type + ",destination=" + m.Destination + map[bool]string{true: ",source=" + m.Source}[m.Source != ""] + map[bool]string{true: ",readonly"}[!m.RW]
+			args = append(args, "--mount", s)
+		}
+	}
+	for _, k := range sortedKeys(labels) {
+		args = append(args, "--label", k+"="+labels[k])
+	}
+	return args
+}
+func BuildHelperDockerArgs(spec HelperSpec) ([]string, error) {
+	for _, m := range spec.Mounts {
+		if m.Destination == RuntimeMountPath || strings.HasPrefix(m.Destination, RuntimeMountPath+"/") || m.Source == RuntimeMountPath || strings.HasPrefix(m.Source, RuntimeMountPath+"/") {
+			return nil, fmt.Errorf("detached helper must never mount %s", RuntimeMountPath)
+		}
+	}
+	args := appendMountsAndLabels([]string{"run", "--detach", "--rm", "--name", spec.Name}, spec.Mounts, spec.Labels)
+	args = append(args, map[bool][]string{true: {"--user", spec.User}}[spec.User != ""]...)
+	args = append(args, map[bool][]string{true: {"--network", spec.Network}}[spec.Network != ""]...)
+	for _, g := range spec.GroupAdd {
+		args = append(args, "--group-add", g)
+	}
+	return append(args, spec.Image, "_upgrade-helper", "--plan", spec.PlanJSON), nil
+}
+func ControlHostHeader(port int) string { return "127.0.0.1:" + strconv.Itoa(port) }
+
+type ControlClient struct {
+	baseURL, hostHeader, token string
+	httpClient                 *http.Client
+}
+
+func NewControlClient(baseURL, hostHeader, token string, httpClient *http.Client) *ControlClient {
+	httpClient = cmp.Or(httpClient, &http.Client{Timeout: 10 * time.Second})
+	return &ControlClient{strings.TrimRight(baseURL, "/"), hostHeader, token, httpClient}
+}
+func (c *ControlClient) expectOK(ctx context.Context, method, path string, auth bool, dst any) error {
+	req, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, nil)
+	if err != nil {
+		return err
+	}
+	req.Host = cmp.Or(c.hostHeader, req.Host)
+	if auth && c.token != "" {
+		req.Header.Set("Authorization", "Bearer "+c.token)
+	}
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("%s %s HTTP %d", method, path, resp.StatusCode)
+	}
+	if dst != nil {
+		return json.NewDecoder(resp.Body).Decode(dst)
+	}
+	return nil
+}
+func (c *ControlClient) Health(ctx context.Context) error {
+	return c.expectOK(ctx, "GET", "/healthz", false, nil)
+}
+func (c *ControlClient) Resume(ctx context.Context) error {
+	return c.expectOK(ctx, "POST", "/resume", true, nil)
+}
+func (c *ControlClient) Status(ctx context.Context) (daemon.StatusSnapshot, error) {
+	var s daemon.StatusSnapshot
+	return s, c.expectOK(ctx, "GET", "/status", true, &s)
+}
+func (c *ControlClient) Pause(ctx context.Context) (PauseResponse, error) {
+	var raw struct {
+		Paused   bool   `json:"paused"`
+		PausedAt string `json:"paused_at"`
+	}
+	if err := c.expectOK(ctx, "POST", "/pause", true, &raw); err != nil {
+		return PauseResponse{}, err
+	}
+	var t time.Time
+	var err error
+	if raw.PausedAt != "" {
+		if t, err = time.Parse(time.RFC3339Nano, raw.PausedAt); err != nil {
+			return PauseResponse{}, err
+		}
+	}
+	return PauseResponse{raw.Paused, t}, nil
+}
+func IsDrained(snap daemon.StatusSnapshot, pausedAt, preSnapTS time.Time) bool {
+	return snap.Paused && len(snap.Pods) == 0 && snap.TS.After(cmp.Or(pausedAt, preSnapTS)) && (snap.Waiting == nil || (*snap.Waiting != "starting" && *snap.Waiting != "docker"))
+}
+func CheckEgressTCP(ctx context.Context, host string, ports []int, dial DialFunc) error {
+	if dial == nil {
+		dial = (&net.Dialer{}).DialContext
+	}
+	for _, p := range ports {
+		conn, err := dial(ctx, "tcp", net.JoinHostPort(host, strconv.Itoa(p)))
+		if err != nil {
+			return fmt.Errorf("dial egress %s:%d: %w", host, p, err)
+		}
+		_ = conn.Close()
+	}
+	return nil
+}
+func Run(ctx context.Context, opts Options) Result {
+	res := Result{ExitCode: ExitOK}
+	opts.OrchestratorContainer = cmp.Or(opts.OrchestratorContainer, DefaultOrchestratorContainer)
+	opts.EgressContainer = cmp.Or(opts.EgressContainer, DefaultEgressContainer)
+	opts.DrainTimeout = cmp.Or(opts.DrainTimeout, DefaultDrainTimeout)
+	opts.HealthTimeout = cmp.Or(opts.HealthTimeout, DefaultHealthTimeout)
+	opts.PollInterval = cmp.Or(opts.PollInterval, DefaultPollInterval)
+	fail := func(code int, err error) Result { res.ExitCode, res.Err = code, err; return res }
+	order := []Component{ComponentRunner, ComponentEgress, ComponentOrchestrator}
+	active := map[Component]bool{ComponentRunner: slices.Contains(opts.Components, ComponentRunner), ComponentEgress: slices.Contains(opts.Components, ComponentEgress), ComponentOrchestrator: slices.Contains(opts.Components, ComponentOrchestrator)}
+	var egressSpec, orchSpec ContainerSpec
+	var err error
+	if active[ComponentEgress] {
+		if egressSpec, err = inspectContainer(ctx, opts.Runner, opts.EgressContainer); err != nil {
+			if opts.ExplicitEgress {
+				return fail(ExitFailed, fmt.Errorf("inspect egress: %w", err))
+			}
+			res.SkippedComponents, res.Warnings, active[ComponentEgress] = append(res.SkippedComponents, ComponentEgress), append(res.Warnings, "skipping absent "+opts.EgressContainer), false
+		}
+	}
+	if active[ComponentOrchestrator] {
+		if orchSpec, err = inspectContainer(ctx, opts.Runner, opts.OrchestratorContainer); err != nil {
+			return fail(ExitFailed, fmt.Errorf("inspect orchestrator: %w", err))
+		}
+		if err = PreflightRuntimeMount(orchSpec, opts.InContainer, opts.AllowPATWipe, opts.VerifyTmpfs); err != nil {
+			return fail(ExitFailed, err)
+		}
+	}
+	targets, pulledIDs := map[Component]string{ComponentEgress: applyVersion(egressSpec.ConfigImage, opts.Version), ComponentOrchestrator: applyVersion(orchSpec.ConfigImage, opts.Version)}, map[Component]string{}
+	if active[ComponentRunner] {
+		env := map[string]string{}
+		for _, kv := range orchSpec.Env {
+			k, v, _ := strings.Cut(kv, "=")
+			env[k] = v
+		}
+		r := ResolveRunnerImage(orchSpec.Cmd, opts.ConfigRunnerImage, env, opts.DefaultRunnerImage, opts.Version)
+		res.Warnings, targets[ComponentRunner] = append(res.Warnings, r.Warnings...), r.Image
+		if opts.Version != "" && (r.Source == "default" || r.Source == "env") {
+			targets[ComponentRunner] = applyVersion(r.Image, opts.Version)
+		}
+	}
+	for _, c := range order {
+		if !active[c] {
+			continue
+		}
+		if _, stderr, err := opts.Runner.Run(ctx, "docker", "pull", targets[c]); err != nil {
+			return fail(ExitFailed, fmt.Errorf("pull %s: %s: %w", c, strings.TrimSpace(string(stderr)), err))
+		}
+		if out, _, err := opts.Runner.Run(ctx, "docker", "image", "inspect", "--format", "{{.Id}}", targets[c]); err == nil && c != ComponentRunner {
+			pulledIDs[c] = strings.TrimSpace(string(out))
+		}
+	}
+	if opts.DryRun || (!active[ComponentEgress] && !active[ComponentOrchestrator]) {
+		return res
+	}
+	preSnap, err := opts.Control.Status(ctx)
+	if err != nil {
+		return fail(ExitFailed, err)
+	}
+	resume := func() {
+		if !preSnap.Paused {
+			_ = opts.Control.Resume(ctx)
+		}
+	}
+	pauseResp, err := opts.Control.Pause(ctx)
+	if err != nil {
+		return fail(ExitFailed, err)
+	}
+	if err := waitUntil(ctx, opts.DrainTimeout, opts.PollInterval, func(ctx context.Context) error {
+		snap, err := opts.Control.Status(ctx)
+		if err != nil || !IsDrained(snap, pauseResp.PausedAt, preSnap.TS) {
+			return fmt.Errorf("drain pending: %v", err)
+		}
+		return nil
+	}); err != nil {
+		resume()
+		return fail(ExitFailed, err)
+	}
+	for _, st := range []struct {
+		c     Component
+		spec  ContainerSpec
+		check func(context.Context) error
+	}{
+		{ComponentEgress, egressSpec, func(ctx context.Context) error {
+			return CheckEgressTCP(ctx, opts.EgressContainer, []int{3128, 5000}, opts.DialEgress)
+		}},
+		{ComponentOrchestrator, orchSpec, func(ctx context.Context) error {
+			insp, err := inspectContainer(ctx, opts.Runner, opts.OrchestratorContainer)
+			if err != nil || (pulledIDs[ComponentOrchestrator] != "" && insp.Image != pulledIDs[ComponentOrchestrator]) {
+				return fmt.Errorf("image mismatch or inspect err: %v", err)
+			}
+			if err := opts.Control.Health(ctx); err != nil {
+				return err
+			}
+			snap, err := opts.Control.Status(ctx)
+			if err != nil || (snap.Waiting != nil && (*snap.Waiting == "starting" || *snap.Waiting == "docker")) {
+				return fmt.Errorf("orchestrator not ready: %v", err)
+			}
+			return nil
+		}},
+	} {
+		if active[st.c] {
+			if err := replaceContainer(ctx, opts, st.spec, targets[st.c], st.check, &res); err != nil {
+				resume()
+				return fail(map[bool]int{true: ExitPartialRollbackFailed, false: ExitFailed}[res.RollbackFailed], err)
+			}
+		}
+	}
+	resume()
+	return res
+}
+func replaceContainer(ctx context.Context, opts Options, spec ContainerSpec, newImage string, check func(context.Context) error, res *Result) error {
+	backup := fmt.Sprintf("%s-backup-%d", spec.Name, time.Now().UnixNano())
+	_, _, _ = opts.Runner.Run(ctx, "docker", "stop", "--time", "15", spec.Name)
+	if _, _, err := opts.Runner.Run(ctx, "docker", "rename", spec.Name, backup); err != nil {
+		return fmt.Errorf("rename %s: %w", spec.Name, err)
+	}
+	rb := func(op string, cause error) error {
+		if !opts.NoRollback || op == "start" {
+			_, _, _ = opts.Runner.Run(ctx, "docker", "stop", "--time", "5", spec.Name)
+			_, _, _ = opts.Runner.Run(ctx, "docker", "rm", "-f", spec.Name)
+			_, _, e1 := opts.Runner.Run(ctx, "docker", "rename", backup, spec.Name)
+			_, _, e2 := opts.Runner.Run(ctx, "docker", "start", spec.Name)
+			if e1 != nil || e2 != nil {
+				res.RollbackFailed = true
+				return fmt.Errorf("%s %s: %w; rollback: %v %v", op, spec.Name, cause, e1, e2)
+			}
+			res.RolledBack = true
+		}
+		return fmt.Errorf("%s %s: %w", op, spec.Name, cause)
+	}
+	if _, _, err := opts.Runner.Run(ctx, "docker", buildRecreateArgs(spec, newImage)...); err != nil {
+		return rb("start", err)
+	}
+	if len(spec.Networks) > 1 {
+		for _, n := range spec.Networks[1:] {
+			na := append([]string{"network", "connect"}, map[bool][]string{true: {"--ip", n.StaticIPv4}}[n.StaticIPv4 != ""]...)
+			if _, _, err := opts.Runner.Run(ctx, "docker", append(na, n.Name, spec.Name)...); err != nil {
+				return rb("network", err)
+			}
+		}
+		if _, _, err := opts.Runner.Run(ctx, "docker", "start", spec.Name); err != nil {
+			return rb("start", err)
+		}
+	}
+	if err := waitUntil(ctx, opts.HealthTimeout, opts.PollInterval, check); err != nil {
+		return rb("health", err)
+	}
+	_, _, _ = opts.Runner.Run(ctx, "docker", "rm", backup)
+	return nil
+}
+func inspectContainer(ctx context.Context, r CommandRunner, name string) (ContainerSpec, error) {
+	out, stderr, err := r.Run(ctx, "docker", "inspect", name)
+	if err != nil {
+		return ContainerSpec{}, fmt.Errorf("%s: %w", strings.TrimSpace(string(stderr)), err)
+	}
+	return ParseContainerInspect(out)
+}
+func waitUntil(ctx context.Context, timeout, interval time.Duration, fn func(context.Context) error) error {
+	for deadline := time.Now().Add(timeout); ; {
+		err := fn(ctx)
+		if err == nil || time.Now().After(deadline) {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(interval):
+		}
+	}
+}
+func buildRecreateArgs(spec ContainerSpec, newImage string) []string {
+	args := appendMountsAndLabels(map[bool][]string{true: {"create", "--name", spec.Name}, false: {"run", "--detach", "--name", spec.Name}}[len(spec.Networks) > 1], spec.Mounts, spec.Labels)
+	for _, k := range sortedKeys(spec.Tmpfs) {
+		args = append(args, "--tmpfs", k+map[bool]string{true: ":" + spec.Tmpfs[k]}[spec.Tmpfs[k] != ""])
+	}
+	for _, f := range []struct {
+		flag string
+		vals []string
+	}{{"--restart", []string{spec.RestartPolicy}}, {"--user", []string{spec.User}}, {"--group-add", spec.GroupAdd}, {"--cap-add", spec.CapAdd}, {"--cap-drop", spec.CapDrop}, {"--security-opt", spec.SecurityOpt}, {"--add-host", spec.ExtraHosts}, {"-e", spec.Env}} {
+		for _, v := range f.vals {
+			if v != "" {
+				args = append(args, f.flag, v)
+			}
+		}
+	}
+	args = append(args, map[bool][]string{true: {"--privileged"}}[spec.Privileged]...)
+	args = append(args, map[bool][]string{true: {"--read-only"}}[spec.ReadonlyRootfs]...)
+	if len(spec.Networks) > 0 {
+		args = append(args, "--network", spec.Networks[0].Name)
+		args = append(args, map[bool][]string{true: {"--ip", spec.Networks[0].StaticIPv4}}[spec.Networks[0].StaticIPv4 != ""]...)
+	}
+	if len(spec.Entrypoint) > 0 {
+		return append(append(append(args, "--entrypoint", spec.Entrypoint[0], newImage), spec.Entrypoint[1:]...), spec.Cmd...)
+	}
+	return append(append(args, newImage), spec.Cmd...)
+}
+func applyVersion(image, version string) string {
+	if version == "" || image == "" {
+		return image
+	}
+	image, _, _ = strings.Cut(image, "@")
+	if i := strings.LastIndex(image, ":"); i > strings.LastIndex(image, "/") {
+		image = image[:i]
+	}
+	return image + map[bool]string{true: "", false: ":"}[strings.HasPrefix(version, "@sha256:")] + version
+}
+func sortedKeys[V any](m map[string]V) []string {
+	k := make([]string, 0, len(m))
+	for s := range m {
+		k = append(k, s)
+	}
+	sort.Strings(k)
+	return k
+}
