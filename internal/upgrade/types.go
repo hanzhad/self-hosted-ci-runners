@@ -79,7 +79,7 @@ type Options struct {
 	DialEgress                                     DialFunc
 	Components                                     []Component
 	ExplicitEgress, InContainer, AllowPATWipe      bool
-	NoRollback, DryRun                             bool
+	NoRollback, DryRun, NoPrune                    bool
 	OrchestratorContainer, EgressContainer         string
 	DefaultRunnerImage, ConfigRunnerImage, Version string
 	DrainTimeout, HealthTimeout, PollInterval      time.Duration
@@ -89,5 +89,7 @@ type Result struct {
 	Err                        error
 	SkippedComponents          []Component
 	Warnings                   []string
+	PrunedImages               []string
+	WouldPruneImages           []string
 	RolledBack, RollbackFailed bool
 }
