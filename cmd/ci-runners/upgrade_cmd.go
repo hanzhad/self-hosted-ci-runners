@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/hanzhad/self-hosted-ci-runners/internal/auth"
+	"github.com/hanzhad/self-hosted-ci-runners/internal/daemon"
 	"github.com/hanzhad/self-hosted-ci-runners/internal/upgrade"
 )
 
@@ -149,9 +150,9 @@ func runUpgradeCmd(args []string, stdout, stderr io.Writer, deps cliDeps) int {
 	if detach {
 		helperID, err := launchDetachedUpgradeHelper(ctx, plan, deps)
 		if err != nil {
-			return emitUpgradeResult(stdout, stderr, jsonOut, plan.Components, "", upgrade.Result{ExitCode: upgrade.ExitFailed, Err: err})
+			return emitUpgradeResult(stdout, stderr, jsonOut, plan.DryRun, plan.Components, "", upgrade.Result{ExitCode: upgrade.ExitFailed, Err: err})
 		}
-		return emitUpgradeResult(stdout, stderr, jsonOut, plan.Components, helperID, upgrade.Result{ExitCode: upgrade.ExitOK})
+		return emitUpgradeResult(stdout, stderr, jsonOut, plan.DryRun, plan.Components, helperID, upgrade.Result{ExitCode: upgrade.ExitOK})
 	}
 
 	opts := upgrade.Options{
@@ -162,13 +163,14 @@ func runUpgradeCmd(args []string, stdout, stderr io.Writer, deps cliDeps) int {
 		DryRun:                plan.DryRun,
 		OrchestratorContainer: plan.OrchestratorContainer,
 		EgressContainer:       plan.EgressContainer,
+		DefaultRunnerImage:    daemon.DefaultRunnerImage,
 		Version:               plan.Version,
 		DrainTimeout:          drainTimeout,
 		HealthTimeout:         healthTimeout,
 	}
 
 	if deps.upgradeRunner != nil {
-		return emitUpgradeResult(stdout, stderr, jsonOut, plan.Components, "", deps.upgradeRunner(ctx, opts))
+		return emitUpgradeResult(stdout, stderr, jsonOut, plan.DryRun, plan.Components, "", deps.upgradeRunner(ctx, opts))
 	}
 
 	runner := deps.upgradeDocker
@@ -181,13 +183,13 @@ func runUpgradeCmd(args []string, stdout, stderr io.Writer, deps cliDeps) int {
 	}
 	ctrl, err := resolveUpgradeControlClient(ctx, runner, plan.OrchestratorContainer, tFlags, deps)
 	if err != nil {
-		return emitUpgradeResult(stdout, stderr, jsonOut, plan.Components, "", upgrade.Result{ExitCode: upgrade.ExitFailed, Err: err})
+		return emitUpgradeResult(stdout, stderr, jsonOut, plan.DryRun, plan.Components, "", upgrade.Result{ExitCode: upgrade.ExitFailed, Err: err})
 	}
 	opts.Runner = runner
 	opts.VerifyTmpfs = verify
 	opts.Control = ctrl
 
-	return emitUpgradeResult(stdout, stderr, jsonOut, plan.Components, "", upgrade.Run(ctx, opts))
+	return emitUpgradeResult(stdout, stderr, jsonOut, plan.DryRun, plan.Components, "", upgrade.Run(ctx, opts))
 }
 
 func runUpgradeHelperCmd(args []string, stdout, stderr io.Writer, deps cliDeps) int {
@@ -248,6 +250,7 @@ func runUpgradeHelperCmd(args []string, stdout, stderr io.Writer, deps cliDeps) 
 		DryRun:                plan.DryRun,
 		OrchestratorContainer: cmp.Or(plan.OrchestratorContainer, upgrade.DefaultOrchestratorContainer),
 		EgressContainer:       cmp.Or(plan.EgressContainer, upgrade.DefaultEgressContainer),
+		DefaultRunnerImage:    daemon.DefaultRunnerImage,
 		Version:               plan.Version,
 		DrainTimeout:          drainTimeout,
 		HealthTimeout:         healthTimeout,
@@ -255,7 +258,7 @@ func runUpgradeHelperCmd(args []string, stdout, stderr io.Writer, deps cliDeps) 
 
 	ctx := context.Background()
 	if deps.upgradeRunner != nil {
-		return emitUpgradeResult(stdout, stderr, false, plan.Components, "", deps.upgradeRunner(ctx, opts))
+		return emitUpgradeResult(stdout, stderr, false, plan.DryRun, plan.Components, "", deps.upgradeRunner(ctx, opts))
 	}
 
 	runner := deps.upgradeDocker
@@ -268,13 +271,13 @@ func runUpgradeHelperCmd(args []string, stdout, stderr io.Writer, deps cliDeps) 
 	}
 	ctrl, err := resolveHelperControlClient(ctx, runner, opts.OrchestratorContainer)
 	if err != nil {
-		return emitUpgradeResult(stdout, stderr, false, plan.Components, "", upgrade.Result{ExitCode: upgrade.ExitFailed, Err: err})
+		return emitUpgradeResult(stdout, stderr, false, plan.DryRun, plan.Components, "", upgrade.Result{ExitCode: upgrade.ExitFailed, Err: err})
 	}
 	opts.Runner = runner
 	opts.VerifyTmpfs = verify
 	opts.Control = ctrl
 
-	return emitUpgradeResult(stdout, stderr, false, plan.Components, "", upgrade.Run(ctx, opts))
+	return emitUpgradeResult(stdout, stderr, false, plan.DryRun, plan.Components, "", upgrade.Run(ctx, opts))
 }
 
 func launchDetachedUpgradeHelper(ctx context.Context, plan upgradePlan, deps cliDeps) (string, error) {
@@ -444,7 +447,7 @@ func parseUpgradeComponents(raw string) ([]upgrade.Component, bool, error) {
 	return ordered, seen[upgrade.ComponentEgress], nil
 }
 
-func emitUpgradeResult(stdout, stderr io.Writer, jsonOut bool, requested []upgrade.Component, helperID string, res upgrade.Result) int {
+func emitUpgradeResult(stdout, stderr io.Writer, jsonOut, dryRun bool, requested []upgrade.Component, helperID string, res upgrade.Result) int {
 	code := res.ExitCode
 	if code == 0 && res.Err != nil {
 		code = upgrade.ExitFailed
@@ -458,7 +461,7 @@ func emitUpgradeResult(stdout, stderr io.Writer, jsonOut bool, requested []upgra
 		warnings = []string{}
 	}
 	updated := []upgrade.Component{}
-	if code == upgrade.ExitOK && helperID == "" {
+	if code == upgrade.ExitOK && helperID == "" && !dryRun {
 		for _, c := range requested {
 			if !slices.Contains(skipped, c) {
 				updated = append(updated, c)
@@ -501,6 +504,10 @@ func emitUpgradeResult(stdout, stderr io.Writer, jsonOut bool, requested []upgra
 			parts[i] = string(c)
 		}
 		_, _ = fmt.Fprintf(stdout, "upgraded: %s\n", strings.Join(parts, ", "))
+		return code
+	}
+	if dryRun {
+		_, _ = fmt.Fprintln(stdout, "dry-run")
 		return code
 	}
 	_, _ = fmt.Fprintln(stdout, "up to date")
