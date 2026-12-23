@@ -181,7 +181,7 @@ func DefaultConfig() Config {
 	megaCPUs := max(numCPU-2, 1)
 
 	return Config{
-		RuntimeProfile: RuntimeKataDragonball,
+		RuntimeProfile: RuntimeSysbox,
 		EgressMode:     EgressModeAllowlist,
 		CacheMaxGB:     DefaultCacheMaxGB,
 		Slots: SlotsConfig{
@@ -329,21 +329,21 @@ func (p RuntimeProfile) TargetOSLabel() string {
 // OCIRuntime returns the Docker OCI runtime name for p.
 func (p RuntimeProfile) OCIRuntime() string {
 	switch p {
-	case "", RuntimeKataDragonball:
+	case "", RuntimeSysbox:
+		return OCIRuntimeSysbox
+	case RuntimeKataDragonball:
 		return OCIRuntimeKataDragonball
 	case RuntimeKataVZ:
 		return OCIRuntimeKataVZ
-	case RuntimeSysbox:
-		return OCIRuntimeSysbox
 	default:
 		return ""
 	}
 }
 
-// EffectiveRuntimeProfile returns c.RuntimeProfile or RuntimeKataDragonball when empty.
+// EffectiveRuntimeProfile returns c.RuntimeProfile or RuntimeSysbox when empty.
 func (c Config) EffectiveRuntimeProfile() RuntimeProfile {
 	if c.RuntimeProfile == "" {
-		return RuntimeKataDragonball
+		return RuntimeSysbox
 	}
 	return c.RuntimeProfile
 }

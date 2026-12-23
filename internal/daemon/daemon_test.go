@@ -1218,9 +1218,9 @@ func TestDaemonRuntimeProfileDefaultsAndRunOncePropagation(t *testing.T) {
 		wantProfile config.RuntimeProfile
 	}{
 		{
-			name:        "empty config defaults to kata-dragonball",
+			name:        "empty config defaults to sysbox",
 			cfgProfile:  "",
-			wantProfile: config.RuntimeKataDragonball,
+			wantProfile: config.RuntimeSysbox,
 		},
 		{
 			name:        "kata-vz from config",
@@ -1696,6 +1696,7 @@ func TestDaemonHotReloadSafeFieldsAndActivePodsPreserved(t *testing.T) {
 	dir := t.TempDir()
 	cfgPath := filepath.Join(dir, "config.yaml")
 	initialYAML := `host_tag: host-a
+runtime_profile: kata-dragonball
 egress_mode: allowlist
 cache_max_gb: 20
 repos:
@@ -1788,6 +1789,7 @@ slots:
 
 	// Update safe runtime fields atomically, removing org/app and reducing little slots to 0.
 	updatedYAML := `host_tag: host-b
+runtime_profile: kata-dragonball
 egress_mode: direct
 repo_egress_modes:
   org/newapp: allowlist
