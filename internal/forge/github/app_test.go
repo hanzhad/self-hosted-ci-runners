@@ -573,3 +573,104 @@ func TestAppValidator(t *testing.T) {
 		}
 	})
 }
+
+func TestAppTokenProviderGetGitReadTokenPermissions(t *testing.T) {
+	var _ auth.GitReadTokenProvider = (*github.AppTokenProvider)(nil)
+
+	_, pkcs1PEM, _ := generateTestRSAKey(t, 2048)
+	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+
+	t.Run("allows contents read, normalized uppercase contents write, and legacy omission", func(t *testing.T) {
+		cases := []struct {
+			name  string
+			perms string
+		}{
+			{name: "contents read", perms: `{"contents":"read","metadata":"read"}`},
+			{name: "uppercase CONTENTS WRITE", perms: `{"CONTENTS":"WRITE","metadata":"read"}`},
+			{name: "legacy response omits permissions", perms: ""},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusCreated)
+					exp := now.Add(time.Hour).Format(time.RFC3339)
+					if tc.perms == "" {
+						_, _ = fmt.Fprintf(w, `{"token":"tok-ok","expires_at":%q}`, exp)
+						return
+					}
+					_, _ = fmt.Fprintf(w, `{"token":"tok-ok","expires_at":%q,"permissions":%s}`, exp, tc.perms)
+				}))
+				defer srv.Close()
+
+				p, err := github.NewAppTokenProvider(
+					42,
+					func() ([]byte, error) { return append([]byte(nil), pkcs1PEM...), nil },
+					github.WithAppBaseURL(srv.URL),
+					github.WithAppHTTPClient(srv.Client()),
+					github.WithAppClock(func() time.Time { return now }),
+					github.WithAppInstallations(map[string]int64{"acme": 500}),
+				)
+				if err != nil {
+					t.Fatalf("NewAppTokenProvider(): %v", err)
+				}
+				tok, err := p.GetGitReadToken("acme", "widget")
+				if err != nil || tok != "tok-ok" {
+					t.Fatalf("GetGitReadToken(acme, widget) = (%q, %v), want (tok-ok, nil)", tok, err)
+				}
+			})
+		}
+	})
+
+	t.Run("rejects missing or none contents permission with wrapped sentinel and remediation", func(t *testing.T) {
+		cases := []struct {
+			name  string
+			perms string
+		}{
+			{name: "missing contents", perms: `{"administration":"write","actions":"read","metadata":"read"}`},
+			{name: "contents none", perms: `{"contents":"none","metadata":"read"}`},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				var mintCount atomic.Int32
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					mintCount.Add(1)
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusCreated)
+					exp := now.Add(time.Hour).Format(time.RFC3339)
+					_, _ = fmt.Fprintf(w, `{"token":"tok-no-contents","expires_at":%q,"permissions":%s}`, exp, tc.perms)
+				}))
+				defer srv.Close()
+
+				p, err := github.NewAppTokenProvider(
+					4242,
+					func() ([]byte, error) { return append([]byte(nil), pkcs1PEM...), nil },
+					github.WithAppBaseURL(srv.URL),
+					github.WithAppHTTPClient(srv.Client()),
+					github.WithAppClock(func() time.Time { return now }),
+					github.WithAppInstallations(map[string]int64{"acme": 500}),
+				)
+				if err != nil {
+					t.Fatalf("NewAppTokenProvider(): %v", err)
+				}
+
+				if tok, err := p.GetToken("acme"); err != nil || tok != "tok-no-contents" {
+					t.Fatalf("GetToken(acme) = (%q, %v), want (tok-no-contents, nil)", tok, err)
+				}
+				_, err = p.GetGitReadToken("acme", "widget")
+				if !errors.Is(err, auth.ErrGitReadPermissionMissing) {
+					t.Fatalf("GetGitReadToken err = %v, want auth.ErrGitReadPermissionMissing", err)
+				}
+				if got := mintCount.Load(); got != 1 {
+					t.Fatalf("mintCount = %d, want 1 (cached permissions should be reused)", got)
+				}
+				msg := err.Error()
+				for _, want := range []string{"4242", "acme", "metadata"} {
+					if !strings.Contains(msg, want) {
+						t.Fatalf("error message %q missing %q", msg, want)
+					}
+				}
+			})
+		}
+	})
+}

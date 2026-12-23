@@ -881,3 +881,87 @@ func TestUnlockUnwrapTrueRejectionsAndRedaction(t *testing.T) {
 		t.Fatal("WrapRunner failure leaked wrapped payload")
 	}
 }
+
+type stubGitReadProvider struct {
+	token       string
+	gitToken    string
+	err         error
+	gitErr      error
+	gitCalled   bool
+	tokenCalled bool
+}
+
+func (s *stubGitReadProvider) GetToken(string) (string, error) {
+	s.tokenCalled = true
+	return s.token, s.err
+}
+
+func (s *stubGitReadProvider) GetGitReadToken(string, string) (string, error) {
+	s.gitCalled = true
+	return s.gitToken, s.gitErr
+}
+
+func (s *stubGitReadProvider) ListOwners() ([]OwnerTokenMeta, error) {
+	return nil, nil
+}
+
+type stubPlainTokenProvider struct {
+	token string
+	err   error
+}
+
+func (s stubPlainTokenProvider) GetToken(string) (string, error) {
+	return s.token, s.err
+}
+
+func (s stubPlainTokenProvider) ListOwners() ([]OwnerTokenMeta, error) {
+	return nil, nil
+}
+
+func TestCompositeTokenProviderGetGitReadToken(t *testing.T) {
+	var _ GitReadTokenProvider = (*CompositeTokenProvider)(nil)
+
+	t.Run("falls back from missing git-read permission to unlocked PAT", func(t *testing.T) {
+		primary := &stubGitReadProvider{
+			token:  "app-tok-no-contents",
+			gitErr: fmt.Errorf("%w: app 42 missing contents:read", ErrGitReadPermissionMissing),
+		}
+		fallback := stubPlainTokenProvider{token: "pat-tok-fallback"}
+
+		composite := NewCompositeTokenProvider(primary, fallback)
+		tok, err := composite.GetGitReadToken("acme", "widget")
+		if err != nil || tok != "pat-tok-fallback" {
+			t.Fatalf("GetGitReadToken = (%q, %v), want (pat-tok-fallback, nil)", tok, err)
+		}
+		if !primary.gitCalled || primary.tokenCalled {
+			t.Fatalf("expected primary GetGitReadToken called and GetToken skipped (git=%v token=%v)", primary.gitCalled, primary.tokenCalled)
+		}
+	})
+
+	t.Run("joins errors and preserves ErrGitReadPermissionMissing when no fallback succeeds", func(t *testing.T) {
+		primary := &stubGitReadProvider{
+			gitErr: fmt.Errorf("%w: app 42 missing contents:read", ErrGitReadPermissionMissing),
+		}
+		fallback := stubPlainTokenProvider{err: ErrTokenNotFound}
+
+		composite := NewCompositeTokenProvider(primary, fallback)
+		_, err := composite.GetGitReadToken("acme", "widget")
+		if !errors.Is(err, ErrGitReadPermissionMissing) {
+			t.Fatalf("GetGitReadToken err = %v, want ErrGitReadPermissionMissing", err)
+		}
+		if !errors.Is(err, ErrTokenNotFound) {
+			t.Fatalf("GetGitReadToken err = %v, want ErrTokenNotFound joined", err)
+		}
+	})
+
+	t.Run("stops fallback immediately on fatal error", func(t *testing.T) {
+		primary := &stubGitReadProvider{gitErr: ErrNotTmpfs}
+		fallback := stubPlainTokenProvider{token: "should-not-be-used"}
+
+		composite := NewCompositeTokenProvider(primary, fallback)
+		_, err := composite.GetGitReadToken("acme", "widget")
+		if !errors.Is(err, ErrNotTmpfs) {
+			t.Fatalf("GetGitReadToken err = %v, want ErrNotTmpfs", err)
+		}
+	})
+}

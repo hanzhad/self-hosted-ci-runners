@@ -101,8 +101,9 @@ func TestBuildAppManifestAndActionURL(t *testing.T) {
 		}
 		if m.DefaultPermissions["administration"] != "write" ||
 			m.DefaultPermissions["actions"] != "read" ||
-			m.DefaultPermissions["metadata"] != "read" {
-			t.Fatalf("DefaultPermissions = %+v, want administration:write, actions:read, metadata:read", m.DefaultPermissions)
+			m.DefaultPermissions["metadata"] != "read" ||
+			m.DefaultPermissions["contents"] != "read" {
+			t.Fatalf("DefaultPermissions = %+v, want administration:write, actions:read, metadata:read, contents:read", m.DefaultPermissions)
 		}
 		if _, hasOrgPerm := m.DefaultPermissions["organization_self_hosted_runners"]; hasOrgPerm {
 			t.Fatalf("personal manifest should not request organization_self_hosted_runners: %+v", m.DefaultPermissions)
