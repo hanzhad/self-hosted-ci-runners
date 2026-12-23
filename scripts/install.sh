@@ -15,16 +15,72 @@ GUEST_TMP_DIR=""
 REMOTE_GUEST_TMP=""
 SKIP_VM=0
 SKIP_COMPOSE=0
+SYSBOX_DEB=""
+WSL2_PROFILE_REASON=""
+SYSBOX_ROLLBACK_ACTIVE=0
+SYSBOX_SUDO=""
+SYSBOX_PKG_NAME=""
+SYSBOX_PREV_INSTALLED=0
+SYSBOX_UNPACKED=0
+DOCKER_STOPPED_FOR_SYSBOX=0
+DOCKER_SOCKET_WAS_ACTIVE=0
+DOCKER_SERVICE_WAS_ACTIVE=0
+SYSBOX_BACKUP_DIR=""
+DAEMON_JSON_PATH=""
+DAEMON_JSON_BACKUP=""
+DAEMON_JSON_EXISTED=0
+DAEMON_JSON_BACKED_UP=0
+
+rollback_sysbox_install() {
+  [ "$SYSBOX_ROLLBACK_ACTIVE" -eq 1 ] || return 0
+  SYSBOX_ROLLBACK_ACTIVE=0
+
+  log "rolling back sysbox package installation"
+  if [ "$SYSBOX_UNPACKED" -eq 1 ] && [ "$SYSBOX_PREV_INSTALLED" -eq 0 ] && [ -n "$SYSBOX_PKG_NAME" ]; then
+    ${SYSBOX_SUDO:+$SYSBOX_SUDO }env DEBIAN_FRONTEND=noninteractive dpkg --remove "$SYSBOX_PKG_NAME" || true
+  fi
+  if [ "$DAEMON_JSON_BACKED_UP" -eq 1 ] && [ -n "$DAEMON_JSON_PATH" ]; then
+    if [ "$DAEMON_JSON_EXISTED" -eq 1 ]; then
+      if [ -f "$DAEMON_JSON_BACKUP" ]; then
+        ${SYSBOX_SUDO:+$SYSBOX_SUDO }cp -p "$DAEMON_JSON_BACKUP" "$DAEMON_JSON_PATH" || true
+      else
+        log "warning: backup missing for existing $DAEMON_JSON_PATH; leaving file untouched"
+      fi
+    elif [ "$DAEMON_JSON_EXISTED" -eq 0 ]; then
+      ${SYSBOX_SUDO:+$SYSBOX_SUDO }rm -f "$DAEMON_JSON_PATH" || true
+    fi
+  fi
+  if [ "$DOCKER_STOPPED_FOR_SYSBOX" -eq 1 ]; then
+    if [ "$DOCKER_SOCKET_WAS_ACTIVE" -eq 1 ]; then
+      ${SYSBOX_SUDO:+$SYSBOX_SUDO }systemctl start docker.socket || true
+    fi
+    if [ "$DOCKER_SERVICE_WAS_ACTIVE" -eq 1 ]; then
+      ${SYSBOX_SUDO:+$SYSBOX_SUDO }systemctl start docker.service || true
+    fi
+  fi
+
+  SYSBOX_UNPACKED=0
+  DAEMON_JSON_BACKED_UP=0
+  DOCKER_STOPPED_FOR_SYSBOX=0
+}
 
 cleanup() {
+  if [ "${SYSBOX_ROLLBACK_ACTIVE:-0}" -eq 1 ]; then
+    rollback_sysbox_install
+  fi
   if [ -n "${REMOTE_GUEST_TMP:-}" ]; then
     limactl shell "$LIMA_NAME" -- rm -f "$REMOTE_GUEST_TMP" >/dev/null 2>&1 || true
   fi
   if [ -n "${GUEST_TMP_DIR:-}" ] && [ -d "$GUEST_TMP_DIR" ]; then
     rm -rf "$GUEST_TMP_DIR"
   fi
+  if [ -n "${SYSBOX_BACKUP_DIR:-}" ] && [ -d "$SYSBOX_BACKUP_DIR" ]; then
+    ${SYSBOX_SUDO:+$SYSBOX_SUDO }rm -rf "$SYSBOX_BACKUP_DIR" || true
+  fi
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 log() {
   printf '[install] %s\n' "$*"
@@ -39,7 +95,7 @@ usage() {
   cat <<'EOF'
 Usage: scripts/install.sh [options]
 
-Install ci-runners on macOS (Lima), native Linux (sysbox), or WSL2 (kata-dragonball).
+Install ci-runners on macOS (Lima), native Linux (sysbox), or WSL2 (sysbox on kernel >= 6.3, else kata-dragonball).
 
 Options:
   --dry-run                  Print planned actions and exit with zero side effects.
@@ -47,6 +103,7 @@ Options:
   --lima-name <name>         Set the macOS Lima VM name (default: ci-runners).
   --bin-path <path>          Install a prebuilt ci-runners binary instead of building.
   --guest-bin-path <path>    Stage a prebuilt Linux arm64 ci-runners binary into the macOS Lima VM.
+  --sysbox-deb <path>        Install a local sysbox-ce .deb safely (unpack before stopping Docker, rollback on failure).
   --skip-vm                  Skip Homebrew Lima installation and VM startup on macOS.
   --skip-compose             Skip docker compose startup on Linux and WSL2.
   -h, --help                 Show this help text and exit.
@@ -118,6 +175,17 @@ parse_args() {
         [ -n "$GUEST_BIN_PATH" ] || die "--guest-bin-path requires a value"
         shift
         ;;
+      --sysbox-deb)
+        [ "$#" -ge 2 ] || die "--sysbox-deb requires a value"
+        [ -n "$2" ] || die "--sysbox-deb requires a value"
+        SYSBOX_DEB="$2"
+        shift 2
+        ;;
+      --sysbox-deb=*)
+        SYSBOX_DEB="${1#--sysbox-deb=}"
+        [ -n "$SYSBOX_DEB" ] || die "--sysbox-deb requires a value"
+        shift
+        ;;
       *)
         die "unknown argument: $1"
         ;;
@@ -141,6 +209,10 @@ validate_args() {
     [ -f "$GUEST_BIN_PATH" ] && [ -r "$GUEST_BIN_PATH" ] || die "--guest-bin-path does not exist or is unreadable: $GUEST_BIN_PATH"
   fi
 
+  if [ -n "$SYSBOX_DEB" ]; then
+    [ -f "$SYSBOX_DEB" ] && [ -r "$SYSBOX_DEB" ] || die "--sysbox-deb does not exist or is unreadable: $SYSBOX_DEB"
+  fi
+
   case "$LIMA_NAME" in
     ""|*[!A-Za-z0-9._-]*)
       die "invalid --lima-name '$LIMA_NAME' (use letters, digits, dots, underscores, or hyphens)"
@@ -149,6 +221,9 @@ validate_args() {
 }
 
 is_wsl2() {
+  if [ -n "${WSL_DISTRO_NAME:-}" ] || [ -n "${WSL_INTEROP:-}" ]; then
+    return 0
+  fi
   local proc_ver="${CI_RUNNERS_PROC_VERSION:-/proc/version}"
   if printf '%s\n' "$KERNEL_REL" | grep -qiE 'microsoft|wsl'; then
     return 0
@@ -157,6 +232,120 @@ is_wsl2() {
     return 0
   fi
   return 1
+}
+
+kernel_is_at_least_6_3() {
+  local rel="${CI_RUNNERS_KERNEL_RELEASE:-$KERNEL_REL}"
+  local major minor
+  if [[ "$rel" =~ ^([0-9]+)\.([0-9]+) ]]; then
+    major=$((10#${BASH_REMATCH[1]}))
+    minor=$((10#${BASH_REMATCH[2]}))
+    if [ "$major" -gt 6 ] || { [ "$major" -eq 6 ] && [ "$minor" -ge 3 ]; }; then
+      return 0
+    fi
+  fi
+  return 1
+}
+
+resolve_docker_data_root() {
+  if [ -n "${CI_RUNNERS_DOCKER_DATA_ROOT:-}" ]; then
+    printf '%s\n' "$CI_RUNNERS_DOCKER_DATA_ROOT"
+    return 0
+  fi
+
+  local root=""
+  if command -v docker >/dev/null 2>&1; then
+    root=$(docker info --format '{{.DockerRootDir}}' 2>/dev/null || true)
+    root=$(printf '%s' "$root" | head -n 1 | tr -d '\r')
+    if [ -n "$root" ]; then
+      printf '%s\n' "$root"
+      return 0
+    fi
+  fi
+
+  local daemon_json="${CI_RUNNERS_DOCKER_DAEMON_JSON:-/etc/docker/daemon.json}"
+  if [ -r "$daemon_json" ]; then
+    root=$(sed -nE 's/.*"data-root"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/p' "$daemon_json" | head -n 1 || true)
+    if [ -n "$root" ]; then
+      printf '%s\n' "$root"
+      return 0
+    fi
+  fi
+
+  printf '/var/lib/docker\n'
+}
+
+nearest_existing_dir() {
+  local probe=$1
+  while [ ! -e "$probe" ] && [ "$probe" != "/" ]; do
+    probe=$(dirname "$probe")
+  done
+  printf '%s\n' "$probe"
+}
+
+detect_fs_type() {
+  local probe
+  probe=$(nearest_existing_dir "$1")
+
+  local fstype=""
+  if command -v findmnt >/dev/null 2>&1; then
+    fstype=$(findmnt -n -o FSTYPE -T "$probe" 2>/dev/null | head -n 1 || true)
+  fi
+  if [ -z "$fstype" ] && command -v stat >/dev/null 2>&1; then
+    fstype=$(stat -f -c '%T' "$probe" 2>/dev/null | head -n 1 || true)
+  fi
+
+  fstype=$(printf '%s' "$fstype" | tr '[:upper:]' '[:lower:]' | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//')
+  case "$fstype" in
+    ext2/ext3) printf 'ext4\n' ;;
+    *)         printf '%s\n' "$fstype" ;;
+  esac
+}
+
+docker_fs_supports_sysbox() {
+  local probe=$1
+  local fstype=$2
+  case "$fstype" in
+    ext4|btrfs|zfs)
+      return 0
+      ;;
+    xfs)
+      command -v xfs_info >/dev/null 2>&1 || return 1
+      xfs_info "$probe" 2>/dev/null | grep -Eq 'ftype=1([^0-9]|$)'
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
+detect_wsl2_profile() {
+  local rel="${CI_RUNNERS_KERNEL_RELEASE:-$KERNEL_REL}"
+  local data_root probe fstype
+  data_root=$(resolve_docker_data_root)
+  probe=$(nearest_existing_dir "$data_root")
+  fstype=$(detect_fs_type "$probe")
+
+  if kernel_is_at_least_6_3 && docker_fs_supports_sysbox "$probe" "$fstype"; then
+    PROFILE="sysbox"
+    WSL2_PROFILE_REASON="WSL2 kernel $rel (>= 6.3) with $fstype Docker data-root ($data_root)"
+  elif ! kernel_is_at_least_6_3; then
+    PROFILE="kata-dragonball"
+    WSL2_PROFILE_REASON="WSL2 kernel $rel (< 6.3); falling back to kata-dragonball"
+  else
+    PROFILE="kata-dragonball"
+    WSL2_PROFILE_REASON="WSL2 Docker data-root ($data_root) uses unsupported filesystem '${fstype:-unknown}' for sysbox; falling back to kata-dragonball"
+  fi
+}
+
+validate_sysbox_deb_target() {
+  [ -n "$SYSBOX_DEB" ] || return 0
+  if [ "$PLATFORM" = "darwin" ]; then
+    die "--sysbox-deb is not supported on macOS"
+  fi
+  if [ "$PROFILE" != "sysbox" ]; then
+    die "--sysbox-deb requires profile 'sysbox' (resolved profile: $PROFILE)"
+  fi
 }
 
 detect_darwin_profile() {
@@ -203,7 +392,9 @@ detect_platform() {
       if is_wsl2; then
         PLATFORM="wsl2"
         if [ -z "$PROFILE" ]; then
-          PROFILE="kata-dragonball"
+          detect_wsl2_profile
+        else
+          WSL2_PROFILE_REASON="explicit --profile $PROFILE"
         fi
       else
         PLATFORM="linux"
@@ -229,6 +420,9 @@ lima_template_for_profile() {
 print_dry_run_plan() {
   log "dry-run mode: no changes will be made"
   log "platform=$PLATFORM os=$OS_NAME arch=$ARCH_NAME profile=$PROFILE"
+  if [ -n "$WSL2_PROFILE_REASON" ]; then
+    log "wsl2_profile_reason=$WSL2_PROFILE_REASON"
+  fi
   if [ -n "$BIN_PATH" ]; then
     log "would install prebuilt binary from $BIN_PATH to $DATA_BIN_PATH"
   elif command -v go >/dev/null 2>&1; then
@@ -260,6 +454,14 @@ print_dry_run_plan() {
         log "would skip Linux arm64 guest binary staging (neither --guest-bin-path, go, nor docker is available)"
       fi
     fi
+  fi
+
+  if [ -n "$SYSBOX_DEB" ]; then
+    log "would back up ${CI_RUNNERS_DOCKER_DAEMON_JSON:-/etc/docker/daemon.json}"
+    log "would run: dpkg --unpack $SYSBOX_DEB"
+    log "would stop active docker.socket and docker.service"
+    log "would run: dpkg --configure -a (with rollback on failure)"
+    log "would restore previous docker.socket and docker.service states"
   fi
 
   if [ -f "$CONFIG_FILE" ]; then
@@ -424,6 +626,94 @@ reconcile_config_profile() {
   fi
 }
 
+install_sysbox_deb() {
+  [ -n "$SYSBOX_DEB" ] || return 0
+  validate_sysbox_deb_target
+
+  command -v dpkg >/dev/null 2>&1 || die "dpkg is required to install --sysbox-deb"
+  command -v dpkg-deb >/dev/null 2>&1 || die "dpkg-deb is required to install --sysbox-deb"
+  command -v systemctl >/dev/null 2>&1 || die "systemctl is required to install --sysbox-deb"
+
+  local systemd_state
+  systemd_state=$(systemctl is-system-running 2>&1 || true)
+  if ! printf '%s\n' "$systemd_state" | grep -Eq '^(running|degraded|starting)$'; then
+    die "systemd is not running (state: ${systemd_state:-unknown}). Add '[boot]' and 'systemd=true' to /etc/wsl.conf, run 'wsl --shutdown', and retry."
+  fi
+
+  if [ "$(id -u)" -eq 0 ]; then
+    SYSBOX_SUDO=""
+  elif command -v sudo >/dev/null 2>&1; then
+    SYSBOX_SUDO="sudo"
+  else
+    die "root privileges or sudo are required to install --sysbox-deb"
+  fi
+
+  SYSBOX_PKG_NAME=$(dpkg-deb -f "$SYSBOX_DEB" Package 2>/dev/null || true)
+  SYSBOX_PKG_NAME=$(printf '%s' "$SYSBOX_PKG_NAME" | tr -d '[:space:]')
+  [ -n "$SYSBOX_PKG_NAME" ] || die "failed to determine Package name from $SYSBOX_DEB"
+
+  if dpkg -s "$SYSBOX_PKG_NAME" 2>/dev/null | grep -Eq '^Status:[[:space:]]*install ok installed$'; then
+    SYSBOX_PREV_INSTALLED=1
+  else
+    SYSBOX_PREV_INSTALLED=0
+  fi
+
+  DOCKER_SOCKET_WAS_ACTIVE=0
+  DOCKER_SERVICE_WAS_ACTIVE=0
+  if systemctl is-active docker.socket >/dev/null 2>&1; then
+    DOCKER_SOCKET_WAS_ACTIVE=1
+  fi
+  if systemctl is-active docker.service >/dev/null 2>&1; then
+    DOCKER_SERVICE_WAS_ACTIVE=1
+  fi
+
+  DAEMON_JSON_PATH="${CI_RUNNERS_DOCKER_DAEMON_JSON:-/etc/docker/daemon.json}"
+  SYSBOX_BACKUP_DIR=$(mktemp -d)
+  DAEMON_JSON_BACKUP="$SYSBOX_BACKUP_DIR/daemon.json"
+  if [ -f "$DAEMON_JSON_PATH" ]; then
+    DAEMON_JSON_EXISTED=1
+    ${SYSBOX_SUDO:+$SYSBOX_SUDO }cp -p "$DAEMON_JSON_PATH" "$DAEMON_JSON_BACKUP"
+    DAEMON_JSON_BACKED_UP=1
+  else
+    DAEMON_JSON_EXISTED=0
+    DAEMON_JSON_BACKED_UP=1
+  fi
+
+  SYSBOX_ROLLBACK_ACTIVE=1
+  log "unpacking $SYSBOX_PKG_NAME from $SYSBOX_DEB before stopping Docker"
+  ${SYSBOX_SUDO:+$SYSBOX_SUDO }env DEBIAN_FRONTEND=noninteractive dpkg --unpack "$SYSBOX_DEB"
+  SYSBOX_UNPACKED=1
+
+  DOCKER_STOPPED_FOR_SYSBOX=1
+  if [ "$DOCKER_SOCKET_WAS_ACTIVE" -eq 1 ]; then
+    ${SYSBOX_SUDO:+$SYSBOX_SUDO }systemctl stop docker.socket
+  fi
+  if [ "$DOCKER_SERVICE_WAS_ACTIVE" -eq 1 ]; then
+    ${SYSBOX_SUDO:+$SYSBOX_SUDO }systemctl stop docker.service
+  fi
+
+  log "configuring $SYSBOX_PKG_NAME"
+  ${SYSBOX_SUDO:+$SYSBOX_SUDO }env DEBIAN_FRONTEND=noninteractive dpkg --configure -a
+
+  SYSBOX_ROLLBACK_ACTIVE=0
+  SYSBOX_UNPACKED=0
+  DAEMON_JSON_BACKED_UP=0
+  DOCKER_STOPPED_FOR_SYSBOX=0
+
+  if [ "$DOCKER_SOCKET_WAS_ACTIVE" -eq 1 ]; then
+    ${SYSBOX_SUDO:+$SYSBOX_SUDO }systemctl start docker.socket
+  fi
+  if [ "$DOCKER_SERVICE_WAS_ACTIVE" -eq 1 ]; then
+    ${SYSBOX_SUDO:+$SYSBOX_SUDO }systemctl start docker.service
+  fi
+
+  if [ -n "$SYSBOX_BACKUP_DIR" ] && [ -d "$SYSBOX_BACKUP_DIR" ]; then
+    ${SYSBOX_SUDO:+$SYSBOX_SUDO }rm -rf "$SYSBOX_BACKUP_DIR"
+    SYSBOX_BACKUP_DIR=""
+  fi
+  log "installed $SYSBOX_PKG_NAME safely"
+}
+
 write_starter_config() {
   if [ -f "$CONFIG_FILE" ]; then
     log "preserving existing config at $CONFIG_FILE"
@@ -513,6 +803,7 @@ main() {
   STATE_DIR="$STATE_HOME/ci-runners"
 
   reconcile_config_profile
+  validate_sysbox_deb_target
 
   if [ "$DRY_RUN" -eq 1 ]; then
     print_dry_run_plan
@@ -524,6 +815,10 @@ main() {
   if [ "$PLATFORM" = "darwin" ] && [ "$SKIP_VM" -eq 0 ]; then
     setup_darwin_vm
     stage_darwin_guest_binary
+  fi
+
+  if [ -n "$SYSBOX_DEB" ]; then
+    install_sysbox_deb
   fi
 
   write_starter_config
