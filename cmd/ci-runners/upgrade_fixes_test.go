@@ -609,7 +609,7 @@ func TestCLIUpgradeDetachOptionBGuards(t *testing.T) {
 		fakeDocker := &fakeUpgradeDockerRunner{
 			fn: func(_ context.Context, _ string, args ...string) ([]byte, []byte, error) {
 				if len(args) >= 2 && args[0] == "inspect" && args[1] == "ci-runners" {
-					return sampleOrchestratorInspectJSON(oldImageID, "myproj_ci-runners-ctrl", "/var/lib/ci-runners"), nil, nil
+					return sampleOrchestratorInspectWithConfigJSON(oldImageID, "ghcr.io/hanzhad/self-hosted-ci-runners/orchestrator:latest", t.TempDir(), "/var/lib/ci-runners", "myproj_ci-runners-ctrl"), nil, nil
 				}
 				return []byte("helper-container-id\n"), nil, nil
 			},
