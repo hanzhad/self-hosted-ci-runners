@@ -41,6 +41,7 @@ const (
 
 var (
 	_              auth.TokenProvider        = (*AppTokenProvider)(nil)
+	_              auth.GitReadTokenProvider = (*AppTokenProvider)(nil)
 	_              forge.CredentialValidator = (*AppValidator)(nil)
 	rs256HeaderB64                           = base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"RS256","typ":"JWT"}`))
 )
@@ -160,8 +161,9 @@ func WithAppInstallations(overrides map[string]int64) AppTokenProviderOption {
 }
 
 type cachedInstallToken struct {
-	token     string
-	expiresAt time.Time
+	token       string
+	expiresAt   time.Time
+	permissions map[string]string
 }
 
 // AppTokenProvider mints and caches per-owner GitHub App installation access tokens.
@@ -214,10 +216,44 @@ func (p *AppTokenProvider) GetToken(owner string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	entry, err := p.getCachedOrMintToken(normOwner)
+	if err != nil {
+		return "", err
+	}
+	return entry.token, nil
+}
+
+// GetGitReadToken returns an installation token verified to include repository Contents read or write permission.
+// Legacy responses that omit the permissions map pass through unchanged.
+func (p *AppTokenProvider) GetGitReadToken(owner, repo string) (string, error) {
+	normOwner, err := auth.NormalizeOwner(owner)
+	if err != nil {
+		return "", err
+	}
+	entry, err := p.getCachedOrMintToken(normOwner)
+	if err != nil {
+		return "", err
+	}
+	if len(entry.permissions) > 0 {
+		contentsPerm := entry.permissions["contents"]
+		if contentsPerm != "read" && contentsPerm != "write" {
+			return "", fmt.Errorf(
+				"%w: GitHub App %d installation for %q lacks 'Contents: Read' permission (granted: %s); enable Repository permissions -> Contents: Read-only in GitHub App settings, accept the permission update on the installation, and restart the daemon (or wait up to 55m for token cache refresh)",
+				auth.ErrGitReadPermissionMissing,
+				p.appID,
+				normOwner,
+				formatAppPermissions(entry.permissions),
+			)
+		}
+	}
+	return entry.token, nil
+}
+
+func (p *AppTokenProvider) getCachedOrMintToken(normOwner string) (cachedInstallToken, error) {
 	p.mu.Lock()
 	if cached, ok := p.tokens[normOwner]; ok && p.now().UTC().Add(DefaultAppRefreshSkew).Before(cached.expiresAt) {
 		p.mu.Unlock()
-		return cached.token, nil
+		return cached, nil
 	}
 	installID, ok := p.overrides[normOwner]
 	if !ok {
@@ -226,23 +262,36 @@ func (p *AppTokenProvider) GetToken(owner string) (string, error) {
 	p.mu.Unlock()
 	if !ok {
 		if err := p.discoverInstallations(context.Background()); err != nil {
-			return "", err
+			return cachedInstallToken{}, err
 		}
 		p.mu.Lock()
 		installID, ok = p.discovered[normOwner]
 		p.mu.Unlock()
 		if !ok {
-			return "", fmt.Errorf("%w: no github app installation for owner %q", auth.ErrTokenNotFound, normOwner)
+			return cachedInstallToken{}, fmt.Errorf("%w: no github app installation for owner %q", auth.ErrTokenNotFound, normOwner)
 		}
 	}
 	minted, err := p.mintInstallationToken(context.Background(), normOwner, installID)
 	if err != nil {
-		return "", err
+		return cachedInstallToken{}, err
 	}
 	p.mu.Lock()
 	p.tokens[normOwner] = minted
 	p.mu.Unlock()
-	return minted.token, nil
+	return minted, nil
+}
+
+func formatAppPermissions(perms map[string]string) string {
+	keys := make([]string, 0, len(perms))
+	for k := range perms {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	parts := make([]string, len(keys))
+	for i, k := range keys {
+		parts[i] = k + ":" + perms[k]
+	}
+	return strings.Join(parts, ", ")
 }
 
 func (p *AppTokenProvider) ListOwners() ([]auth.OwnerTokenMeta, error) {
@@ -334,8 +383,9 @@ func (p *AppTokenProvider) mintInstallationToken(ctx context.Context, normOwner 
 	}
 	label := fmt.Sprintf("/app/installations/%d/access_tokens", installID)
 	var wire struct {
-		Token     string    `json:"token"`
-		ExpiresAt time.Time `json:"expires_at"`
+		Token       string            `json:"token"`
+		ExpiresAt   time.Time         `json:"expires_at"`
+		Permissions map[string]string `json:"permissions"`
 	}
 	if _, status, err := doAppJSON(ctx, p.httpClient, http.MethodPost, p.rawBaseURL+label, jwtStr, label, &wire); err != nil {
 		if status == http.StatusNotFound || (errors.Is(err, forge.ErrPermanentAuth) && !errors.Is(err, forge.ErrRedirectBlocked)) {
@@ -357,7 +407,18 @@ func (p *AppTokenProvider) mintInstallationToken(ctx context.Context, normOwner 
 	if exp.IsZero() {
 		exp = p.now().UTC().Add(time.Hour)
 	}
-	return cachedInstallToken{token: token, expiresAt: exp}, nil
+	var perms map[string]string
+	if len(wire.Permissions) > 0 {
+		perms = make(map[string]string, len(wire.Permissions))
+		for k, v := range wire.Permissions {
+			nk := strings.ToLower(strings.TrimSpace(k))
+			if nk == "" {
+				continue
+			}
+			perms[nk] = strings.ToLower(strings.TrimSpace(v))
+		}
+	}
+	return cachedInstallToken{token: token, expiresAt: exp, permissions: perms}, nil
 }
 
 type AppValidatorOption func(*AppValidator)
