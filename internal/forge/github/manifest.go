@@ -83,6 +83,7 @@ func buildAppManifest(opts manifestOptions, callbackURL string) appManifest {
 		"administration": "write",
 		"actions":        "read",
 		"metadata":       "read",
+		"contents":       "read",
 	}
 	if strings.TrimSpace(opts.Org) != "" {
 		perms["organization_self_hosted_runners"] = "write"

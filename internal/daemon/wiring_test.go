@@ -917,3 +917,196 @@ func TestDaemonWiringHostCachePrunerTriggersAndStatus(t *testing.T) {
 		t.Fatalf("expected WaitAsync() called once on Daemon.Run exit, got %d", waits)
 	}
 }
+
+type fakeGitReadTokens struct {
+	owners     []auth.OwnerTokenMeta
+	ownerToken string
+	gitToken   string
+	gitErr     error
+	gitCalls   int
+	getCalls   int
+	lastOwner  string
+	lastRepo   string
+}
+
+func (f *fakeGitReadTokens) GetToken(owner string) (string, error) {
+	f.getCalls++
+	if f.ownerToken != "" {
+		return f.ownerToken, nil
+	}
+	return "token-" + owner, nil
+}
+
+func (f *fakeGitReadTokens) GetGitReadToken(owner, repo string) (string, error) {
+	f.gitCalls++
+	f.lastOwner = owner
+	f.lastRepo = repo
+	return f.gitToken, f.gitErr
+}
+
+func (f *fakeGitReadTokens) ListOwners() ([]auth.OwnerTokenMeta, error) {
+	return f.owners, nil
+}
+
+func TestDaemonWiringPrefersGitReadTokenOverGetToken(t *testing.T) {
+	now := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
+	cfg := daemonTestConfig(t)
+	fg := newFakeForge()
+	fg.runs["org/app"] = []forge.WorkflowRun{
+		{ID: 50, Name: "CI", HeadBranch: "main", Status: "queued", CreatedAt: now},
+	}
+	fg.jobs[50] = []forge.WorkflowJob{
+		{ID: 501, RunID: 50, Name: "unit", Status: "queued", Labels: []string{"self-hosted", "little"}, CreatedAt: now},
+	}
+	dk := &fakeDocker{}
+	tokens := &fakeGitReadTokens{
+		owners:     []auth.OwnerTokenMeta{{Owner: "org"}},
+		ownerToken: "owner-only-token",
+		gitToken:   "git-read-token",
+	}
+	gitSeed := &fakeGitSeed{scratchRoot: "/var/lib/ci-runners/scratch"}
+	d, err := NewDaemon(
+		cfg,
+		fg,
+		dk,
+		tokens,
+		WithClock(func() time.Time { return now }),
+		WithGitSeed(gitSeed),
+	)
+	if err != nil {
+		t.Fatalf("NewDaemon() error = %v", err)
+	}
+	if _, err := d.RunOnce(context.Background()); err != nil {
+		t.Fatalf("RunOnce() error = %v", err)
+	}
+	if tokens.gitCalls != 1 || tokens.lastOwner != "org" || tokens.lastRepo != "app" {
+		t.Fatalf("expected 1 GetGitReadToken(org, app) call, got calls=%d owner=%q repo=%q", tokens.gitCalls, tokens.lastOwner, tokens.lastRepo)
+	}
+	if tokens.getCalls != 0 {
+		t.Fatalf("expected GetToken skipped when GetGitReadToken is implemented, got %d calls", tokens.getCalls)
+	}
+	if len(gitSeed.prepareCalls) != 1 || gitSeed.prepareCalls[0].token != "git-read-token" {
+		t.Fatalf("expected gitSeed.Prepare token=git-read-token, got %+v", gitSeed.prepareCalls)
+	}
+}
+
+func TestDaemonWiringLogsTokenErrorAndPassesEmptyToken(t *testing.T) {
+	now := time.Date(2026, 12, 23, 12, 5, 0, 0, time.UTC)
+	cfg := daemonTestConfig(t)
+	fg := newFakeForge()
+	fg.runs["org/app"] = []forge.WorkflowRun{
+		{ID: 60, Name: "CI", HeadBranch: "main", Status: "queued", CreatedAt: now},
+	}
+	fg.jobs[60] = []forge.WorkflowJob{
+		{ID: 601, RunID: 60, Name: "unit", Status: "queued", Labels: []string{"self-hosted", "little"}, CreatedAt: now},
+	}
+	dk := &fakeDocker{}
+	tokens := &fakeGitReadTokens{
+		owners: []auth.OwnerTokenMeta{{Owner: "org"}},
+		gitErr: fmt.Errorf("%w: app 42 missing contents:read", auth.ErrGitReadPermissionMissing),
+	}
+	gitSeed := &fakeGitSeed{scratchRoot: "/var/lib/ci-runners/scratch"}
+	var logs []string
+	d, err := NewDaemon(
+		cfg,
+		fg,
+		dk,
+		tokens,
+		WithClock(func() time.Time { return now }),
+		WithGitSeed(gitSeed),
+		WithLogger(func(format string, args ...any) {
+			logs = append(logs, fmt.Sprintf(format, args...))
+		}),
+	)
+	if err != nil {
+		t.Fatalf("NewDaemon() error = %v", err)
+	}
+	if _, err := d.RunOnce(context.Background()); err != nil {
+		t.Fatalf("RunOnce() error = %v", err)
+	}
+	if len(gitSeed.prepareCalls) != 1 || gitSeed.prepareCalls[0].token != "" {
+		t.Fatalf("expected gitSeed.Prepare called with empty token, got %+v", gitSeed.prepareCalls)
+	}
+	if len(dk.runCalls) != 1 {
+		t.Fatalf("expected pod to still spawn without seed, got %d RunPod calls", len(dk.runCalls))
+	}
+	joined := strings.Join(logs, "\n")
+	if !strings.Contains(joined, "org/app") || !strings.Contains(joined, "contents:read") {
+		t.Fatalf("expected explicit diagnostic log for git-seed token error, got:\n%s", joined)
+	}
+}
+
+func TestLocalGitSeedManagerSkipsFetchOnEmptyToken(t *testing.T) {
+	scratchRoot := t.TempDir()
+	mirrorRoot := filepath.Join(t.TempDir(), "mirrors")
+	marker := filepath.Join(t.TempDir(), "git-invoked")
+	fakeGit := filepath.Join(t.TempDir(), "fake-git.sh")
+	script := "#!/bin/sh\necho invoked > \"" + marker + "\"\nexit 1\n"
+	if err := os.WriteFile(fakeGit, []byte(script), 0o700); err != nil {
+		t.Fatalf("write fake git: %v", err)
+	}
+
+	var logs []string
+	mgr := NewLocalGitSeedManager(mirrorRoot, scratchRoot).
+		WithRemoteURL(func(owner, repo string) string {
+			return "https://example.invalid/" + owner + "/" + repo + ".git"
+		}).
+		WithLogger(func(format string, args ...any) {
+			logs = append(logs, fmt.Sprintf(format, args...))
+		})
+	mgr.mirror.GitBin = fakeGit
+
+	gotPath, err := mgr.Prepare(context.Background(), "box-org-app-empty001", "org", "app", "")
+	if err != nil {
+		t.Fatalf("Prepare() unexpected error: %v", err)
+	}
+	if gotPath != filepath.Join(scratchRoot, "box-org-app-empty001") {
+		t.Fatalf("Prepare() path = %q", gotPath)
+	}
+	if info, statErr := os.Stat(gotPath); statErr != nil || !info.IsDir() {
+		t.Fatalf("expected pod scratch dir created, stat err = %v", statErr)
+	}
+	if _, statErr := os.Stat(marker); !os.IsNotExist(statErr) {
+		t.Fatalf("git binary must not be invoked when token is empty")
+	}
+	if len(logs) == 0 {
+		t.Fatal("expected warning log when skipping git-seed fetch without token")
+	}
+}
+
+func TestLocalGitSeedManagerLogsRemediationOnRepoNotFoundOrUnauthorized(t *testing.T) {
+	const secretToken = "synthetic-daemon-secret-1111"
+	scratchRoot := t.TempDir()
+	mirrorRoot := filepath.Join(t.TempDir(), "mirrors")
+	fakeGit := filepath.Join(t.TempDir(), "fake-git.sh")
+	script := "#!/bin/sh\nif [ \"$1\" = \"init\" ]; then mkdir -p \"$3\" && : > \"$3/HEAD\"; exit 0; fi\necho \"remote: Repository not found.\" >&2\nexit 128\n"
+	if err := os.WriteFile(fakeGit, []byte(script), 0o700); err != nil {
+		t.Fatalf("write fake git: %v", err)
+	}
+
+	var logs []string
+	mgr := NewLocalGitSeedManager(mirrorRoot, scratchRoot).
+		WithRemoteURL(func(owner, repo string) string {
+			return "https://example.invalid/" + owner + "/" + repo + ".git"
+		}).
+		WithLogger(func(format string, args ...any) {
+			logs = append(logs, fmt.Sprintf(format, args...))
+		})
+	mgr.mirror.GitBin = fakeGit
+
+	gotPath, err := mgr.Prepare(context.Background(), "box-org-app-autherr1", "org", "app", secretToken)
+	if err != nil {
+		t.Fatalf("Prepare() unexpected error: %v", err)
+	}
+	if info, statErr := os.Stat(gotPath); statErr != nil || !info.IsDir() {
+		t.Fatalf("expected pod scratch dir created, stat err = %v", statErr)
+	}
+	joined := strings.Join(logs, "\n")
+	if strings.Contains(joined, secretToken) {
+		t.Fatalf("warning log leaked token:\n%s", joined)
+	}
+	lower := strings.ToLower(joined)
+	if !strings.Contains(lower, "org/app") || (!strings.Contains(lower, "access") && !strings.Contains(lower, "permission")) {
+		t.Fatalf("expected provider-agnostic repo-access remediation hint in logs, got:\n%s", joined)
+	}
+}
