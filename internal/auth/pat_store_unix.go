@@ -66,12 +66,14 @@ func checkFileOwnership(info os.FileInfo, wantUID, wantGID uint32) error {
 	return nil
 }
 
+var currentEUID = func() uint32 { return uint32(os.Geteuid()) }
+
 func checkFileOwnerEUID(info os.FileInfo) error {
 	st, ok := info.Sys().(*syscall.Stat_t)
 	if !ok {
 		return fmt.Errorf("%w: unable to inspect file ownership", ErrBadOwnership)
 	}
-	wantUID := uint32(os.Geteuid())
+	wantUID := currentEUID()
 	if st.Uid != wantUID {
 		return fmt.Errorf("%w: got uid %d, want %d", ErrBadOwnership, st.Uid, wantUID)
 	}

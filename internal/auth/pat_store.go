@@ -144,7 +144,7 @@ func (s *PATStore) GetToken(owner string) (string, error) {
 	}
 
 	tokenPath := filepath.Join(s.patDir, normOwner)
-	if err := verifyRegularFile0600(tokenPath); err != nil {
+	if err := verifyPATFile0600(tokenPath); err != nil {
 		return "", fmt.Errorf("token for owner %q: %w", normOwner, err)
 	}
 
@@ -183,7 +183,7 @@ func (s *PATStore) ListOwners() ([]OwnerTokenMeta, error) {
 		}
 
 		tokenPath := filepath.Join(s.patDir, name)
-		if err := verifyRegularFile0600(tokenPath); err != nil {
+		if err := verifyPATFile0600(tokenPath); err != nil {
 			return nil, fmt.Errorf("token file %q: %w", name, err)
 		}
 
@@ -340,6 +340,9 @@ func scrubAndRemovePATFile(path string) error {
 	if !info.Mode().IsRegular() {
 		return errors.New("not a regular file")
 	}
+	if err := checkFileOwnerEUID(info); err != nil {
+		return err
+	}
 	if err := scrubFileNoFollow(path); err != nil && !os.IsNotExist(err) {
 		return err
 	}
@@ -376,6 +379,20 @@ func verifyRegularFile0600(path string) error {
 	if !info.Mode().IsRegular() {
 		return errors.New("not a regular file")
 	}
+	return checkFileMode(info, patFileMode)
+}
+
+func verifyPATFile0600(path string) error {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return ErrSymlink
+	}
+	if !info.Mode().IsRegular() {
+		return errors.New("not a regular file")
+	}
 	if err := checkFileMode(info, patFileMode); err != nil {
 		return err
 	}
@@ -400,7 +417,7 @@ func rejectExistingSymlinkOrDir(path string) error {
 }
 
 func readExpiryFile(path string) (*string, error) {
-	if err := verifyRegularFile0600(path); err != nil {
+	if err := verifyPATFile0600(path); err != nil {
 		if os.IsNotExist(err) {
 			return nil, nil
 		}
