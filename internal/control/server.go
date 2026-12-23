@@ -33,7 +33,7 @@ const (
 // Controller exposes daemon status and pause/resume controls to the Control API.
 type Controller interface {
 	Snapshot() daemon.StatusSnapshot
-	Pause() error
+	Pause() (time.Time, error)
 	Resume() error
 }
 
@@ -315,11 +315,15 @@ func (s *Server) serveRoutes(w http.ResponseWriter, r *http.Request, requireBear
 			writeMethodNotAllowed(w, http.MethodPost)
 			return
 		}
-		if err := s.ctrl.Pause(); err != nil {
+		pausedAt, err := s.ctrl.Pause()
+		if err != nil {
 			writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("pause failed: %v", err))
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]bool{"paused": true})
+		writeJSON(w, http.StatusOK, map[string]any{
+			"paused":    true,
+			"paused_at": pausedAt.UTC().Format(time.RFC3339Nano),
+		})
 
 	case "/resume":
 		if requireBearer && !s.opts.APIToken.VerifyBearer(r.Header.Get("Authorization")) {

@@ -216,6 +216,12 @@ func runDaemonCmd(args []string, stderr io.Writer) error {
 	if fs.NArg() > 0 {
 		return fmt.Errorf("unexpected positional arguments: %v", fs.Args())
 	}
+	runnerImageFlagSet := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "runner-image" {
+			runnerImageFlagSet = true
+		}
+	})
 
 	cfg, err := config.Load(configPath)
 	if err != nil {
@@ -250,24 +256,55 @@ func runDaemonCmd(args []string, stderr io.Writer) error {
 		return err
 	}
 	var tokenProvider auth.TokenProvider = patStore
+	var tokenReloader func(config.Config) (auth.TokenProvider, error)
 	if ghProvider, ok := provider.(*forgegithub.Provider); ok {
 		secrets := auth.NewSecretStore(filepath.Join(cfg.Paths.RunDir, "secrets.d"))
-		if tokenProvider, err = ghProvider.NewTokenProvider(cfg, secrets, patStore); err != nil {
-			return fmt.Errorf("configure forge token provider (%s): %w", provider.Name(), err)
+		initialProvider, tpErr := ghProvider.NewTokenProvider(cfg, secrets, patStore)
+		if tpErr != nil {
+			return fmt.Errorf("configure forge token provider (%s): %w", provider.Name(), tpErr)
+		}
+		reloadable := auth.NewReloadableTokenProvider(initialProvider)
+		tokenProvider = reloadable
+		tokenReloader = func(newCfg config.Config) (auth.TokenProvider, error) {
+			return ghProvider.NewTokenProvider(newCfg, secrets, patStore)
 		}
 	}
 	forgeClient, err := provider.NewClient(forge.ClientConfig{Tokens: tokenProvider})
 	if err != nil {
 		return fmt.Errorf("create forge client (%s): %w", provider.Name(), err)
 	}
+	pinnedRunnerImage := ""
+	fallbackRunnerImage := ""
+	if runnerImageFlagSet && strings.TrimSpace(runnerImage) != "" {
+		pinnedRunnerImage = strings.TrimSpace(runnerImage)
+		if strings.TrimSpace(cfg.RunnerImage) != "" {
+			logf("warning: --runner-image=%q overrides config.yaml runner_image=%q", pinnedRunnerImage, cfg.RunnerImage)
+		}
+	} else if strings.TrimSpace(runnerImage) != "" {
+		// CI_RUNNER_IMAGE env fallback (non-pinning; overridable by config.yaml reloads).
+		fallbackRunnerImage = strings.TrimSpace(runnerImage)
+	}
+	resolvedRunnerImage := pinnedRunnerImage
+	if resolvedRunnerImage == "" {
+		resolvedRunnerImage = strings.TrimSpace(cfg.RunnerImage)
+	}
+	if resolvedRunnerImage == "" {
+		resolvedRunnerImage = fallbackRunnerImage
+	}
 	if cfg.EffectiveRuntimeProfile().IsVM() {
-		vmClient, vmOpts, vmErr := buildVMDaemonClientAndOptions(cfg, runnerImage, logf)
+		vmClient, vmOpts, vmErr := buildVMDaemonClientAndOptions(cfg, pinnedRunnerImage, logf)
 		if vmErr != nil {
 			return vmErr
 		}
+		if fallbackRunnerImage != "" {
+			vmOpts = append(vmOpts, daemon.WithFallbackRunnerImage(fallbackRunnerImage))
+		}
+		if tokenReloader != nil {
+			vmOpts = append(vmOpts, daemon.WithTokenProviderReloader(tokenReloader))
+		}
 		return serveDaemon(cfg, allowNonLoopback, apiToken, forgeClient, vmClient, tokenProvider, vmOpts, logf)
 	}
-	dockerClient := newDaemonDockerClient(cfg, runnerImage)
+	dockerClient := newDaemonDockerClient(cfg, resolvedRunnerImage)
 
 	podNetMgr := daemon.NewDockerPodNetworkManager(
 		network.NewManager(nil),
@@ -280,7 +317,13 @@ func runDaemonCmd(args []string, stderr io.Writer) error {
 	if hostStateDir := strings.TrimSpace(os.Getenv("CI_RUNNERS_STATE_DIR")); hostStateDir != "" {
 		gitSeedMgr.WithHostScratchRoot(filepath.Join(hostStateDir, "scratch"))
 	}
-	opts := newDaemonOptions(cfg, runnerImage, logf, podNetMgr, gitSeedMgr)
+	opts := newDaemonOptions(cfg, pinnedRunnerImage, logf, podNetMgr, gitSeedMgr)
+	if fallbackRunnerImage != "" {
+		opts = append(opts, daemon.WithFallbackRunnerImage(fallbackRunnerImage))
+	}
+	if tokenReloader != nil {
+		opts = append(opts, daemon.WithTokenProviderReloader(tokenReloader))
+	}
 	helperImage := strings.TrimSpace(os.Getenv("CI_ORCHESTRATOR_IMAGE"))
 	if helperImage == "" {
 		helperImage = cache.DefaultHelperImage

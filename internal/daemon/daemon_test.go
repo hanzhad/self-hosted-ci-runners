@@ -444,7 +444,7 @@ func TestPauseFilePersistence(t *testing.T) {
 		t.Fatalf("expected initial Paused=false")
 	}
 
-	if err := d.Pause(); err != nil {
+	if _, err := d.Pause(); err != nil {
 		t.Fatalf("Pause() error = %v", err)
 	}
 	if !d.Paused() || !d.Snapshot().Paused {
@@ -723,7 +723,7 @@ func TestStatusSnapshotJSONShapeAndConcurrentAccess(t *testing.T) {
 				if id%2 == 0 {
 					_, _ = d.RunOnce(context.Background())
 				} else {
-					_ = d.Pause()
+					_, _ = d.Pause()
 					_ = d.Snapshot()
 					_ = d.Resume()
 				}
@@ -745,7 +745,7 @@ func TestMidTickPauseAndResumePreservedInSnapshot(t *testing.T) {
 
 	// Pause mid-tick during forge polling: Snapshot().Paused must remain true after RunOnce finishes.
 	fg.onListRuns = func() {
-		if err := d.Pause(); err != nil {
+		if _, err := d.Pause(); err != nil {
 			t.Errorf("mid-tick Pause() error = %v", err)
 		}
 	}
@@ -791,7 +791,7 @@ func TestMidPollPausePreventsSpawn(t *testing.T) {
 	}
 
 	fg.onListRuns = func() {
-		if err := d.Pause(); err != nil {
+		if _, err := d.Pause(); err != nil {
 			t.Errorf("mid-poll Pause() error = %v", err)
 		}
 	}
@@ -838,7 +838,7 @@ func TestMidSpawnLoopPauseClearsRemainingIssued(t *testing.T) {
 		}
 
 		fg.onCreateJITConfig = func() {
-			if err := d.Pause(); err != nil {
+			if _, err := d.Pause(); err != nil {
 				t.Errorf("mid-loop Pause() error = %v", err)
 			}
 		}
@@ -883,7 +883,7 @@ func TestMidSpawnLoopPauseClearsRemainingIssued(t *testing.T) {
 		}
 
 		dk.onRunPod = func() {
-			if err := d.Pause(); err != nil {
+			if _, err := d.Pause(); err != nil {
 				t.Errorf("mid-RunPod Pause() error = %v", err)
 			}
 		}
@@ -2082,7 +2082,7 @@ func TestDaemonHotReloadConcurrentNextPollIntervalRace(t *testing.T) {
 		for i := 0; i < 50; i++ {
 			_ = d.NextPollInterval(i%2, 0, now)
 			_ = d.Snapshot()
-			_ = d.Pause()
+			_, _ = d.Pause()
 			_ = d.Resume()
 		}
 	}()
