@@ -86,6 +86,9 @@ func TestBuildRecreateArgsVolumeNamesPortsAndInit(t *testing.T) {
 		Init: true,
 		PortBindings: map[string][]PortBinding{
 			"47291/tcp": {{HostIP: "127.0.0.1", HostPort: "47291"}},
+			"47292/tcp": {{HostIP: "127.0.0.1", HostPort: ""}},
+			"47293/tcp": {{HostIP: "::1", HostPort: "47293"}},
+			"47294/tcp": {{HostIP: "::1", HostPort: ""}},
 			"80/tcp":    {{HostPort: "8080"}},
 			"9090/tcp":  {{}},
 		},
@@ -125,6 +128,9 @@ func TestBuildRecreateArgsVolumeNamesPortsAndInit(t *testing.T) {
 		"--mount type=volume,destination=/var/lib/fallback,source=fallback-vol",
 		"--init",
 		"-p 127.0.0.1:47291:47291/tcp",
+		"-p 127.0.0.1::47292/tcp",
+		"-p [::1]:47293:47293/tcp",
+		"-p [::1]::47294/tcp",
 		"-p 8080:80/tcp",
 		"-p 9090/tcp",
 	} {

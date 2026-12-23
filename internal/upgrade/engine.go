@@ -437,8 +437,8 @@ func buildRecreateArgs(spec ContainerSpec, newImage string) []string {
 	}
 	for _, containerPort := range sortedKeys(spec.PortBindings) {
 		for _, b := range spec.PortBindings[containerPort] {
-			if b.HostIP != "" && b.HostPort != "" {
-				args = append(args, "-p", b.HostIP+":"+b.HostPort+":"+containerPort)
+			if b.HostIP != "" {
+				args = append(args, "-p", net.JoinHostPort(b.HostIP, b.HostPort)+":"+containerPort)
 			} else if b.HostPort != "" {
 				args = append(args, "-p", b.HostPort+":"+containerPort)
 			} else {
