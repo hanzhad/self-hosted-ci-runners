@@ -265,8 +265,12 @@ func Run(ctx context.Context, opts Options) Result {
 		if err = PreflightRuntimeMount(orchSpec, opts.InContainer, opts.AllowPATWipe, opts.VerifyTmpfs); err != nil {
 			return fail(ExitFailed, err)
 		}
+	} else if active[ComponentRunner] {
+		if spec, err := inspectContainer(ctx, opts.Runner, opts.OrchestratorContainer); err == nil {
+			orchSpec = spec
+		}
 	}
-	targets, pulledIDs := map[Component]string{ComponentEgress: applyVersion(egressSpec.ConfigImage, opts.Version), ComponentOrchestrator: applyVersion(orchSpec.ConfigImage, opts.Version)}, map[Component]string{}
+	targets, pulledIDs := map[Component]string{ComponentEgress: ApplyVersion(egressSpec.ConfigImage, opts.Version), ComponentOrchestrator: ApplyVersion(orchSpec.ConfigImage, opts.Version)}, map[Component]string{}
 	if active[ComponentRunner] {
 		env := map[string]string{}
 		for _, kv := range orchSpec.Env {
@@ -276,8 +280,14 @@ func Run(ctx context.Context, opts Options) Result {
 		r := ResolveRunnerImage(orchSpec.Cmd, opts.ConfigRunnerImage, env, opts.DefaultRunnerImage, opts.Version)
 		res.Warnings, targets[ComponentRunner] = append(res.Warnings, r.Warnings...), r.Image
 		if opts.Version != "" && (r.Source == "default" || r.Source == "env") {
-			targets[ComponentRunner] = applyVersion(r.Image, opts.Version)
+			targets[ComponentRunner] = ApplyVersion(r.Image, opts.Version)
 		}
+	}
+	if opts.DryRun {
+		if !opts.NoPrune {
+			res.WouldPruneImages = planPrune(ctx, opts, order, active, targets, orchSpec, egressSpec, &res)
+		}
+		return res
 	}
 	for _, c := range order {
 		if !active[c] {
@@ -286,11 +296,14 @@ func Run(ctx context.Context, opts Options) Result {
 		if _, stderr, err := opts.Runner.Run(ctx, "docker", "pull", targets[c]); err != nil {
 			return fail(ExitFailed, fmt.Errorf("pull %s: %s: %w", c, strings.TrimSpace(string(stderr)), err))
 		}
-		if out, _, err := opts.Runner.Run(ctx, "docker", "image", "inspect", "--format", "{{.Id}}", targets[c]); err == nil && c != ComponentRunner {
+		if out, _, err := opts.Runner.Run(ctx, "docker", "image", "inspect", "--format", "{{.Id}}", targets[c]); err == nil {
 			pulledIDs[c] = strings.TrimSpace(string(out))
 		}
 	}
-	if opts.DryRun || (!active[ComponentEgress] && !active[ComponentOrchestrator]) {
+	if !active[ComponentEgress] && !active[ComponentOrchestrator] {
+		if !opts.NoPrune {
+			pruneSupersededImages(ctx, opts, order, active, targets, pulledIDs, &res)
+		}
 		return res
 	}
 	preSnap, err := opts.Control.Status(ctx)
@@ -347,6 +360,9 @@ func Run(ctx context.Context, opts Options) Result {
 		}
 	}
 	resume()
+	if !opts.NoPrune {
+		pruneSupersededImages(ctx, opts, order, active, targets, pulledIDs, &res)
+	}
 	return res
 }
 func wrapDockerErr(err error, stderr []byte) error {
@@ -455,7 +471,7 @@ func buildRecreateArgs(spec ContainerSpec, newImage string) []string {
 	}
 	return append(append(args, newImage), spec.Cmd...)
 }
-func applyVersion(image, version string) string {
+func ApplyVersion(image, version string) string {
 	if version == "" || image == "" {
 		return image
 	}
@@ -464,6 +480,245 @@ func applyVersion(image, version string) string {
 		image = image[:i]
 	}
 	return image + map[bool]string{true: "", false: ":"}[strings.HasPrefix(version, "@sha256:")] + version
+}
+func extractRepo(ref string) string {
+	ref = strings.TrimSpace(ref)
+	if ref == "" {
+		return ""
+	}
+	ref, _, _ = strings.Cut(ref, "@")
+	if i := strings.LastIndex(ref, ":"); i > strings.LastIndex(ref, "/") {
+		ref = ref[:i]
+	}
+	return ref
+}
+func isManagedRepository(repo string) bool {
+	const marker = "self-hosted-ci-runners/"
+	var name string
+	if strings.HasPrefix(repo, marker) {
+		name = strings.TrimPrefix(repo, marker)
+	} else if idx := strings.LastIndex(repo, "/"+marker); idx > 0 {
+		name = repo[idx+1+len(marker):]
+	} else {
+		return false
+	}
+	return name != "" && !strings.Contains(name, "/")
+}
+func normalizeRef(ref string) string {
+	ref = strings.TrimSpace(ref)
+	if ref == "" || strings.Contains(ref, "@") {
+		return ref
+	}
+	if strings.LastIndex(ref, ":") > strings.LastIndex(ref, "/") {
+		return ref
+	}
+	return ref + ":latest"
+}
+func planPrune(ctx context.Context, opts Options, order []Component, active map[Component]bool, targets map[Component]string, orchSpec, egressSpec ContainerSpec, res *Result) []string {
+	exclude := map[string]bool{}
+	if active[ComponentOrchestrator] && orchSpec.ID != "" {
+		exclude[orchSpec.ID] = true
+	}
+	if active[ComponentEgress] && egressSpec.ID != "" {
+		exclude[egressSpec.ID] = true
+	}
+	return discoverPruneCandidates(ctx, opts, order, active, targets, nil, true, exclude, res)
+}
+func pruneSupersededImages(ctx context.Context, opts Options, order []Component, active map[Component]bool, targets, pulledIDs map[Component]string, res *Result) {
+	candidates := discoverPruneCandidates(ctx, opts, order, active, targets, pulledIDs, false, nil, res)
+	for _, cand := range candidates {
+		if _, stderr, err := opts.Runner.Run(ctx, "docker", "rmi", cand); err != nil {
+			res.Warnings = append(res.Warnings, fmt.Sprintf("prune image %s: %v", cand, wrapDockerErr(err, stderr)))
+			continue
+		}
+		res.PrunedImages = append(res.PrunedImages, cand)
+	}
+}
+func discoverPruneCandidates(ctx context.Context, opts Options, order []Component, active map[Component]bool, targets, pulledIDs map[Component]string, dryRun bool, excludeCIDs map[string]bool, res *Result) []string {
+	eligibleRepos := map[string]bool{}
+	skippedRepos := map[string]bool{}
+	protectedIDs := map[string]bool{}
+	protectedRefs := map[string]bool{}
+	for _, c := range order {
+		if !active[c] || targets[c] == "" {
+			continue
+		}
+		target := targets[c]
+		protectedRefs[normalizeRef(target)] = true
+		repo := extractRepo(target)
+		if !isManagedRepository(repo) {
+			if !dryRun && pulledIDs[c] != "" {
+				protectedIDs[pulledIDs[c]] = true
+			}
+			continue
+		}
+		if dryRun {
+			if out, _, err := opts.Runner.Run(ctx, "docker", "image", "inspect", "--format", "{{.Id}}", target); err == nil {
+				if id := strings.TrimSpace(string(out)); id != "" {
+					protectedIDs[id] = true
+				}
+			}
+			eligibleRepos[repo] = true
+			continue
+		}
+		id := strings.TrimSpace(pulledIDs[c])
+		if id == "" {
+			res.Warnings = append(res.Warnings, fmt.Sprintf("prune images: skipping %s: target image ID unavailable", repo))
+			skippedRepos[repo] = true
+			continue
+		}
+		protectedIDs[id] = true
+		eligibleRepos[repo] = true
+	}
+	for repo := range skippedRepos {
+		delete(eligibleRepos, repo)
+	}
+	if len(eligibleRepos) == 0 {
+		return nil
+	}
+	if cfgImg := strings.TrimSpace(opts.ConfigRunnerImage); cfgImg != "" {
+		protectedRefs[normalizeRef(cfgImg)] = true
+		if out, _, err := opts.Runner.Run(ctx, "docker", "image", "inspect", "--format", "{{.Id}}", cfgImg); err == nil {
+			if id := strings.TrimSpace(string(out)); id != "" {
+				protectedIDs[id] = true
+			}
+		}
+	}
+	psOut, psStderr, psErr := opts.Runner.Run(ctx, "docker", "ps", "-a", "--no-trunc", "-q")
+	if psErr != nil {
+		res.Warnings = append(res.Warnings, fmt.Sprintf("prune images: skipped: list containers: %v", wrapDockerErr(psErr, psStderr)))
+		return nil
+	}
+	var cids []string
+	for _, line := range strings.Split(string(psOut), "\n") {
+		id := strings.TrimSpace(line)
+		if id == "" || excludeCIDs[id] {
+			continue
+		}
+		cids = append(cids, id)
+	}
+	if len(cids) > 0 {
+		iargs := append([]string{"inspect", "--format={{.Image}}\t{{.Config.Image}}"}, cids...)
+		iout, istderr, ierr := opts.Runner.Run(ctx, "docker", iargs...)
+		if ierr != nil {
+			res.Warnings = append(res.Warnings, fmt.Sprintf("prune images: skipped: inspect containers: %v", wrapDockerErr(ierr, istderr)))
+			return nil
+		}
+		addContainerProtections(iout, protectedIDs, protectedRefs)
+	}
+	taggedSet := map[string]bool{}
+	for _, repo := range sortedKeys(eligibleRepos) {
+		out, stderr, err := opts.Runner.Run(ctx, "docker", "images", "--no-trunc", "--format", "{{.Repository}}\t{{.Tag}}\t{{.ID}}", repo)
+		if err != nil {
+			res.Warnings = append(res.Warnings, fmt.Sprintf("prune images: list %s: %v", repo, wrapDockerErr(err, stderr)))
+			continue
+		}
+		for _, line := range strings.Split(string(out), "\n") {
+			line = strings.TrimSpace(line)
+			if line == "" {
+				continue
+			}
+			parts := strings.Split(line, "\t")
+			if len(parts) != 3 {
+				continue
+			}
+			r, tag, id := strings.TrimSpace(parts[0]), strings.TrimSpace(parts[1]), strings.TrimSpace(parts[2])
+			if r != repo || tag == "" || tag == "<none>" {
+				continue
+			}
+			ref := r + ":" + tag
+			if protectedIDs[id] || protectedRefs[ref] {
+				continue
+			}
+			taggedSet[ref] = true
+		}
+	}
+	danglingSet := map[string]bool{}
+	dout, dstderr, derr := opts.Runner.Run(ctx, "docker", "images", "--no-trunc", "--filter", "dangling=true", "-q")
+	if derr != nil {
+		res.Warnings = append(res.Warnings, fmt.Sprintf("prune images: list dangling: %v", wrapDockerErr(derr, dstderr)))
+	} else {
+		var danglingIDs []string
+		for _, line := range strings.Split(string(dout), "\n") {
+			if id := strings.TrimSpace(line); id != "" {
+				danglingIDs = append(danglingIDs, id)
+			}
+		}
+		if len(danglingIDs) > 0 {
+			iargs := append([]string{"image", "inspect", "--format", "{{.Id}}\t{{json .RepoDigests}}"}, danglingIDs...)
+			iout, istderr, ierr := opts.Runner.Run(ctx, "docker", iargs...)
+			if ierr != nil {
+				res.Warnings = append(res.Warnings, fmt.Sprintf("prune images: inspect dangling: %v", wrapDockerErr(ierr, istderr)))
+			} else {
+				for _, line := range strings.Split(string(iout), "\n") {
+					line = strings.TrimSpace(line)
+					if line == "" {
+						continue
+					}
+					id, rawDigests, ok := strings.Cut(line, "\t")
+					if !ok {
+						continue
+					}
+					id = strings.TrimSpace(id)
+					if id == "" || protectedIDs[id] {
+						continue
+					}
+					var digests []string
+					if err := json.Unmarshal([]byte(strings.TrimSpace(rawDigests)), &digests); err != nil || len(digests) == 0 {
+						continue
+					}
+					allEligible := true
+					for _, d := range digests {
+						dRepo, _, hasAt := strings.Cut(d, "@")
+						if !hasAt || !eligibleRepos[dRepo] {
+							allEligible = false
+							break
+						}
+					}
+					if allEligible {
+						danglingSet[id] = true
+					}
+				}
+			}
+		}
+	}
+	return append(sortedKeys(taggedSet), sortedKeys(danglingSet)...)
+}
+func addContainerProtections(raw []byte, protectedIDs, protectedRefs map[string]bool) {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" {
+		return
+	}
+	if strings.HasPrefix(trimmed, "[") {
+		var arr []struct {
+			Image  string
+			Config struct{ Image string }
+		}
+		if err := json.Unmarshal([]byte(trimmed), &arr); err == nil {
+			for _, c := range arr {
+				if c.Image != "" {
+					protectedIDs[c.Image] = true
+				}
+				if c.Config.Image != "" {
+					protectedRefs[normalizeRef(c.Config.Image)] = true
+				}
+			}
+			return
+		}
+	}
+	for _, line := range strings.Split(trimmed, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		imgID, cfgImg, _ := strings.Cut(line, "\t")
+		if imgID = strings.TrimSpace(imgID); imgID != "" {
+			protectedIDs[imgID] = true
+		}
+		if cfgImg = strings.TrimSpace(cfgImg); cfgImg != "" {
+			protectedRefs[normalizeRef(cfgImg)] = true
+		}
+	}
 }
 func sortedKeys[V any](m map[string]V) []string {
 	k := make([]string, 0, len(m))
