@@ -129,28 +129,25 @@ func appendMountsAndLabels(args []string, mounts []MountSpec, labels map[string]
 	for _, m := range mounts {
 		if m.Type == "bind" {
 			args = append(args, "-v", m.Source+":"+m.Destination+":"+map[bool]string{true: "rw", false: "ro"}[m.RW])
+		} else if m.Type != "" {
+			s := "type=" + m.Type + ",destination=" + m.Destination + map[bool]string{true: ",source=" + m.Source}[m.Source != ""] + map[bool]string{true: ",readonly"}[!m.RW]
+			args = append(args, "--mount", s)
 		}
 	}
-	keys := sortedKeys(labels)
-	for _, k := range keys {
+	for _, k := range sortedKeys(labels) {
 		args = append(args, "--label", k+"="+labels[k])
 	}
 	return args
 }
 func BuildHelperDockerArgs(spec HelperSpec) ([]string, error) {
 	for _, m := range spec.Mounts {
-		for _, p := range []string{m.Destination, m.Source} {
-			if p == RuntimeMountPath || strings.HasPrefix(p, RuntimeMountPath+"/") {
-				return nil, fmt.Errorf("detached helper must never mount %s", RuntimeMountPath)
-			}
+		if m.Destination == RuntimeMountPath || strings.HasPrefix(m.Destination, RuntimeMountPath+"/") || m.Source == RuntimeMountPath || strings.HasPrefix(m.Source, RuntimeMountPath+"/") {
+			return nil, fmt.Errorf("detached helper must never mount %s", RuntimeMountPath)
 		}
 	}
 	args := appendMountsAndLabels([]string{"run", "--detach", "--rm", "--name", spec.Name}, spec.Mounts, spec.Labels)
-	for _, kv := range [][2]string{{"--user", spec.User}, {"--network", spec.Network}} {
-		if kv[1] != "" {
-			args = append(args, kv[0], kv[1])
-		}
-	}
+	args = append(args, map[bool][]string{true: {"--user", spec.User}}[spec.User != ""]...)
+	args = append(args, map[bool][]string{true: {"--network", spec.Network}}[spec.Network != ""]...)
 	for _, g := range spec.GroupAdd {
 		args = append(args, "--group-add", g)
 	}
@@ -207,18 +204,17 @@ func (c *ControlClient) Pause(ctx context.Context) (PauseResponse, error) {
 	if err := c.expectOK(ctx, "POST", "/pause", true, &raw); err != nil {
 		return PauseResponse{}, err
 	}
-	out := PauseResponse{Paused: raw.Paused}
+	var t time.Time
+	var err error
 	if raw.PausedAt != "" {
-		var err error
-		if out.PausedAt, err = time.Parse(time.RFC3339Nano, raw.PausedAt); err != nil {
+		if t, err = time.Parse(time.RFC3339Nano, raw.PausedAt); err != nil {
 			return PauseResponse{}, err
 		}
 	}
-	return out, nil
+	return PauseResponse{raw.Paused, t}, nil
 }
 func IsDrained(snap daemon.StatusSnapshot, pausedAt, preSnapTS time.Time) bool {
-	cutoff := cmp.Or(pausedAt, preSnapTS)
-	return snap.Paused && len(snap.Pods) == 0 && snap.TS.After(cutoff) && (snap.Waiting == nil || (*snap.Waiting != "starting" && *snap.Waiting != "docker"))
+	return snap.Paused && len(snap.Pods) == 0 && snap.TS.After(cmp.Or(pausedAt, preSnapTS)) && (snap.Waiting == nil || (*snap.Waiting != "starting" && *snap.Waiting != "docker"))
 }
 func CheckEgressTCP(ctx context.Context, host string, ports []int, dial DialFunc) error {
 	if dial == nil {
@@ -367,6 +363,17 @@ func replaceContainer(ctx context.Context, opts Options, spec ContainerSpec, new
 	if _, _, err := opts.Runner.Run(ctx, "docker", buildRecreateArgs(spec, newImage)...); err != nil {
 		return rb("start", err)
 	}
+	if len(spec.Networks) > 1 {
+		for _, n := range spec.Networks[1:] {
+			na := append([]string{"network", "connect"}, map[bool][]string{true: {"--ip", n.StaticIPv4}}[n.StaticIPv4 != ""]...)
+			if _, _, err := opts.Runner.Run(ctx, "docker", append(na, n.Name, spec.Name)...); err != nil {
+				return rb("network", err)
+			}
+		}
+		if _, _, err := opts.Runner.Run(ctx, "docker", "start", spec.Name); err != nil {
+			return rb("start", err)
+		}
+	}
 	if err := waitUntil(ctx, opts.HealthTimeout, opts.PollInterval, check); err != nil {
 		return rb("health", err)
 	}
@@ -394,7 +401,10 @@ func waitUntil(ctx context.Context, timeout, interval time.Duration, fn func(con
 	}
 }
 func buildRecreateArgs(spec ContainerSpec, newImage string) []string {
-	args := appendMountsAndLabels([]string{"run", "--detach", "--name", spec.Name}, spec.Mounts, spec.Labels)
+	args := appendMountsAndLabels(map[bool][]string{true: {"create", "--name", spec.Name}, false: {"run", "--detach", "--name", spec.Name}}[len(spec.Networks) > 1], spec.Mounts, spec.Labels)
+	for _, k := range sortedKeys(spec.Tmpfs) {
+		args = append(args, "--tmpfs", k+map[bool]string{true: ":" + spec.Tmpfs[k]}[spec.Tmpfs[k] != ""])
+	}
 	for _, f := range []struct {
 		flag string
 		vals []string
@@ -405,26 +415,16 @@ func buildRecreateArgs(spec ContainerSpec, newImage string) []string {
 			}
 		}
 	}
-	for _, bf := range []struct {
-		f  string
-		on bool
-	}{{"--privileged", spec.Privileged}, {"--read-only", spec.ReadonlyRootfs}} {
-		if bf.on {
-			args = append(args, bf.f)
-		}
-	}
+	args = append(args, map[bool][]string{true: {"--privileged"}}[spec.Privileged]...)
+	args = append(args, map[bool][]string{true: {"--read-only"}}[spec.ReadonlyRootfs]...)
 	if len(spec.Networks) > 0 {
 		args = append(args, "--network", spec.Networks[0].Name)
-		if ip := spec.Networks[0].StaticIPv4; ip != "" {
-			args = append(args, "--ip", ip)
-		}
+		args = append(args, map[bool][]string{true: {"--ip", spec.Networks[0].StaticIPv4}}[spec.Networks[0].StaticIPv4 != ""]...)
 	}
-	var epTail []string
 	if len(spec.Entrypoint) > 0 {
-		args, epTail = append(args, "--entrypoint", spec.Entrypoint[0]), spec.Entrypoint[1:]
+		return append(append(append(args, "--entrypoint", spec.Entrypoint[0], newImage), spec.Entrypoint[1:]...), spec.Cmd...)
 	}
-	args = append(append(args, newImage), epTail...)
-	return append(args, spec.Cmd...)
+	return append(append(args, newImage), spec.Cmd...)
 }
 func applyVersion(image, version string) string {
 	if version == "" || image == "" {
@@ -434,10 +434,7 @@ func applyVersion(image, version string) string {
 	if i := strings.LastIndex(image, ":"); i > strings.LastIndex(image, "/") {
 		image = image[:i]
 	}
-	if strings.HasPrefix(version, "@sha256:") {
-		return image + version
-	}
-	return image + ":" + version
+	return image + map[bool]string{true: "", false: ":"}[strings.HasPrefix(version, "@sha256:")] + version
 }
 func sortedKeys[V any](m map[string]V) []string {
 	k := make([]string, 0, len(m))
