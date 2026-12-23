@@ -126,6 +126,7 @@ Automatic guardrails pause new pod launches when host capacity tightens:
 ## Documentation and Verification
 
 - [Architecture](docs/architecture.md) — `tini` + `ci-pod-init`, runtime profiles, `ci-runner-cache`, firewalls, `ci-egress`, `registry`, `.git` mirror seeding, and Control API.
+- [GitHub Apps Guide](docs/github-apps.md) — recommended App topologies (solo, untrusted VPS, team/org), double opt-in, `PEM` key lifecycle, `pin-vault` setup, and PAT migration cleanup.
 - [Operations Runbook](docs/operations.md) — WSL2, Linux Sysbox, macOS Lima setup, `PIN_VAULT_WRAP` / `--unwrap`, `ci-runners setup --install-firewall`, and `delivery-gate`.
 - [Optimizing CI Jobs](docs/optimizing-jobs.md) — slot classes (`little`, `big`, `mega`), `steal_after_seconds`, `mega` drain mode, `host_tag` targeting, `claim_delay_seconds`, `label_aliases`, and `vars.CI_RUNNER`.
 - [Security Policy](SECURITY.md) & [Contributing](CONTRIBUTING.md)
