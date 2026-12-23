@@ -462,14 +462,11 @@ run_setup_check() {
   if [ -n "$setup_out" ]; then
     printf '%s\n' "$setup_out"
   fi
-  if [ "$setup_rc" -ne 0 ]; then
-    if printf '%s\n' "$setup_out" | grep -Eq 'runtime_tmpfs'; then
-      die "runtime_tmpfs check failed. Run: sudo ci-runners setup --install-runtime-dir"
-    fi
-    exit "$setup_rc"
-  fi
-  if printf '%s\n' "$setup_out" | grep -Eq '^fail[[:space:]]+runtime_tmpfs'; then
+  if printf '%s\n' "$setup_out" | grep -Eq '^\[FAIL\][[:space:]]+runtime_tmpfs:'; then
     die "runtime_tmpfs check failed. Run: sudo ci-runners setup --install-runtime-dir"
+  fi
+  if [ "$setup_rc" -ne 0 ]; then
+    exit "$setup_rc"
   fi
 }
 

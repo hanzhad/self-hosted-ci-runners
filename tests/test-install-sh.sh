@@ -720,9 +720,7 @@ printf 'ci-runners_env CI_RUNNERS_LIMA_INSTANCE=%s
 printf 'ci-runners %s
 ' "$*" >> "$CALLS"
 if [ "${1:-}" = "setup" ]; then
-  printf 'fail    runtime_tmpfs: /run/ci-runners is missing
-'
-  printf '        Run: sudo ci-runners setup --install-runtime-dir
+  printf '[FAIL] runtime_tmpfs: /run/ci-runners is missing
 '
   exit 1
 fi
@@ -738,7 +736,7 @@ printf 'ci-runners_env CI_RUNNERS_LIMA_INSTANCE=%s
 printf 'ci-runners %s
 ' "$*" >> "$CALLS"
 if [ "${1:-}" = "setup" ]; then
-  printf 'pass    runtime_tmpfs: /run/ci-runners is a tmpfs with uid=65532 gid=65532
+  printf '[PASS] runtime_tmpfs: /run/ci-runners is a tmpfs with uid=65532 gid=65532
 '
 fi
 STUB
@@ -764,6 +762,30 @@ mock_prebuilt_setup_pass_with_runtime_tmpfs
 run_installer --bin-path "$PREBUILT"
 check "runtime_tmpfs pass exits 0" rc_zero
 check "runtime_tmpfs pass runs ci-runners setup before docker compose up" called_before '^ci-runners setup ' '^docker compose .*-f .*up'
+
+# 12d. Unrelated setup failure with [PASS] runtime_tmpfs propagates failure without runtime_tmpfs remediation
+mock_prebuilt_setup_pass_runtime_fail_kvm() {
+  cat > "$PREBUILT" <<'STUB'
+#!/usr/bin/env bash
+printf 'ci-runners_env CI_RUNNERS_LIMA_INSTANCE=%s\n' "${CI_RUNNERS_LIMA_INSTANCE:-}" >> "$CALLS"
+printf 'ci-runners %s\n' "$*" >> "$CALLS"
+if [ "${1:-}" = "setup" ]; then
+  printf '[PASS] runtime_tmpfs: /run/ci-runners is a tmpfs with uid=65532 gid=65532\n'
+  printf '[FAIL] kvm: /dev/kvm not found\n'
+  exit 1
+fi
+STUB
+  chmod +x "$PREBUILT"
+}
+
+fresh
+mock_uname Linux 6.8.0-generic x86_64
+mock_docker
+mock_prebuilt_setup_pass_runtime_fail_kvm
+run_installer --bin-path "$PREBUILT"
+check "unrelated setup failure exits 1" [ "$RC" -eq 1 ]
+check "unrelated setup failure with [PASS] runtime_tmpfs omits --install-runtime-dir remediation" not_ok out_has 'sudo ci-runners setup --install-runtime-dir'
+check "unrelated setup failure does not invoke docker compose up" not_called '^docker compose .*-f .*up'
 
 # 12c. install.sh contains explicit runtime_tmpfs gate remediation referencing --install-runtime-dir
 check "install.sh references runtime_tmpfs gate" grep -Eq -- 'runtime_tmpfs' "$INSTALLER"
