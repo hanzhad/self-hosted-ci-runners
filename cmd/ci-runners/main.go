@@ -956,6 +956,7 @@ func runSetupCmd(args []string, stdout, stderr io.Writer, deps cliDeps) error {
 	fs.SetOutput(stderr)
 
 	var asJSON bool
+	var forceHost bool
 	var printFirewall bool
 	var installFirewall bool
 	var printRuntimeDir bool
@@ -963,6 +964,7 @@ func runSetupCmd(args []string, stdout, stderr io.Writer, deps cliDeps) error {
 	var profileRaw string
 	var configPath string
 	fs.BoolVar(&asJSON, "json", false, "Print readiness report as JSON")
+	fs.BoolVar(&forceHost, "force-host", false, "Run full host readiness checks even inside a container")
 	fs.BoolVar(&printFirewall, "print-firewall", false, "Print the firewall script and systemd unit to stdout")
 	fs.BoolVar(&installFirewall, "install-firewall", false, "Install and enable ci-runners-firewall.service (requires root)")
 	fs.BoolVar(&printRuntimeDir, "print-runtime-dir", false, "Print the /run/ci-runners systemd mount unit and tmpfiles rule to stdout")
@@ -1052,10 +1054,11 @@ func runSetupCmd(args []string, stdout, stderr io.Writer, deps cliDeps) error {
 	if profileOverride != "" {
 		opts.RuntimeProfile = profileOverride
 	}
+	opts.ForceHostChecks = forceHost
 
 	hostReport := runSetupCheck(ctx, deps, opts)
 	checks = append(checks, hostReport.Checks...)
-	report := setup.BuildReport(checks)
+	report := hostReport.WithChecks(checks)
 
 	if err := writeSetupReport(stdout, report, asJSON); err != nil {
 		return err
@@ -1071,10 +1074,12 @@ func runDoctorCmd(args []string, stdout, stderr io.Writer, deps cliDeps) error {
 	fs.SetOutput(stderr)
 
 	var asJSON bool
+	var forceHost bool
 	var configPath string
 	var profileRaw string
 	var tFlags controlTransportFlags
 	fs.BoolVar(&asJSON, "json", false, "Print doctor report as JSON")
+	fs.BoolVar(&forceHost, "force-host", false, "Run full host readiness checks even inside a container")
 	fs.StringVar(&configPath, "config", "", "Path to config.yaml")
 	fs.StringVar(&profileRaw, "profile", "", "Runtime profile override (kata-dragonball, kata-vz, sysbox, tart, qemu, hyperv)")
 	registerTransportFlags(fs, &tFlags)
@@ -1130,6 +1135,7 @@ func runDoctorCmd(args []string, stdout, stderr io.Writer, deps cliDeps) error {
 	if profileOverride != "" {
 		opts.RuntimeProfile = profileOverride
 	}
+	opts.ForceHostChecks = forceHost
 
 	hostReport := runSetupCheck(ctx, effectiveDeps, opts)
 	checks = append(checks, hostReport.Checks...)
@@ -1157,7 +1163,7 @@ func runDoctorCmd(args []string, stdout, stderr io.Writer, deps cliDeps) error {
 		})
 	}
 
-	report := setup.BuildReport(checks)
+	report := hostReport.WithChecks(checks)
 	if err := writeSetupReport(stdout, report, asJSON); err != nil {
 		return err
 	}

@@ -57,10 +57,35 @@ type CheckResult struct {
 	Remediation string `json:"remediation,omitempty"`
 }
 
+// ReportScope indicates whether readiness checks ran on the host or inside a container.
+type ReportScope string
+
+const (
+	ReportScopeHost      ReportScope = "host"
+	ReportScopeContainer ReportScope = "container"
+)
+
 // Report aggregates all readiness checks.
 type Report struct {
-	OK     bool          `json:"ok"`
-	Checks []CheckResult `json:"checks"`
+	OK                bool           `json:"ok"`
+	Scope             ReportScope    `json:"scope,omitempty"`
+	Container         *ContainerInfo `json:"container,omitempty"`
+	HostChecksSkipped bool           `json:"host_checks_skipped,omitempty"`
+	Checks            []CheckResult  `json:"checks"`
+}
+
+// WithChecks returns a copy of r with checks replaced and OK recomputed.
+func (r Report) WithChecks(checks []CheckResult) Report {
+	ok := true
+	for _, c := range checks {
+		if c.Status == StatusFail {
+			ok = false
+			break
+		}
+	}
+	r.OK = ok
+	r.Checks = checks
+	return r
 }
 
 // FS abstracts filesystem inspection and permission probing for unit tests.
@@ -77,7 +102,10 @@ type CommandRunner func(ctx context.Context, name string, args ...string) ([]byt
 type Options struct {
 	FS                   FS
 	RunCmd               CommandRunner
+	LookupEnv            func(string) (string, bool)
 	IsWSL                func() bool
+	IsContainer          func() ContainerInfo
+	ForceHostChecks      bool
 	GOOS                 string
 	GOARCH               string
 	RuntimeProfile       config.RuntimeProfile
@@ -117,12 +145,21 @@ func defaultCommandRunner(ctx context.Context, name string, args ...string) ([]b
 	return exec.CommandContext(ctx, name, args...).CombinedOutput()
 }
 
-func defaultIsWSL(fsys FS) bool {
-	if strings.TrimSpace(os.Getenv("WSL_DISTRO_NAME")) != "" ||
-		strings.TrimSpace(os.Getenv("WSL_INTEROP")) != "" {
+func defaultIsWSL(fsys FS, lookupEnv func(string) (string, bool)) bool {
+	if lookupEnv == nil {
+		lookupEnv = os.LookupEnv
+	}
+	if v, ok := lookupEnv("WSL_DISTRO_NAME"); ok && strings.TrimSpace(v) != "" {
 		return true
 	}
-	data, err := fsys.ReadFile("/proc/version")
+	if v, ok := lookupEnv("WSL_INTEROP"); ok && strings.TrimSpace(v) != "" {
+		return true
+	}
+	procVersionPath := "/proc/version"
+	if v, ok := lookupEnv("CI_RUNNERS_PROC_VERSION"); ok && strings.TrimSpace(v) != "" {
+		procVersionPath = strings.TrimSpace(v)
+	}
+	data, err := fsys.ReadFile(procVersionPath)
 	if err != nil {
 		return false
 	}
@@ -140,9 +177,17 @@ func Run(ctx context.Context, opts Options) Report {
 	if runCmd == nil {
 		runCmd = defaultCommandRunner
 	}
+	lookupEnv := opts.LookupEnv
+	if lookupEnv == nil {
+		lookupEnv = os.LookupEnv
+	}
 	isWSL := opts.IsWSL
 	if isWSL == nil {
-		isWSL = func() bool { return defaultIsWSL(fsys) }
+		isWSL = func() bool { return defaultIsWSL(fsys, lookupEnv) }
+	}
+	isContainer := opts.IsContainer
+	if isContainer == nil {
+		isContainer = func() ContainerInfo { return DetectContainer(fsys, lookupEnv) }
 	}
 
 	goos := strings.TrimSpace(opts.GOOS)
@@ -163,6 +208,12 @@ func Run(ctx context.Context, opts Options) Report {
 				Remediation: "Set runtime_profile to kata-dragonball, kata-vz, sysbox, tart, qemu, or hyperv.",
 			},
 		})
+	}
+
+	if !opts.ForceHostChecks {
+		if ci := isContainer(); ci.InContainer {
+			return runContainerModeChecks(fsys, ci)
+		}
 	}
 
 	kvmPath := strings.TrimSpace(opts.KVMPath)
@@ -191,7 +242,9 @@ func Run(ctx context.Context, opts Options) Report {
 	}
 	pinVaultWrap := strings.TrimSpace(opts.PinVaultWrap)
 	if pinVaultWrap == "" {
-		pinVaultWrap = strings.TrimSpace(os.Getenv("PIN_VAULT_WRAP"))
+		if v, ok := lookupEnv("PIN_VAULT_WRAP"); ok {
+			pinVaultWrap = strings.TrimSpace(v)
+		}
 	}
 
 	effectiveProfile := opts.RuntimeProfile
@@ -199,15 +252,19 @@ func Run(ctx context.Context, opts Options) Report {
 		effectiveProfile = opts.Config.EffectiveRuntimeProfile()
 	}
 	if effectiveProfile.IsVM() {
-		return runVMChecks(ctx, fsys, runCmd, goos, goarch, effectiveProfile, opts.Config, kvmPath)
+		rep := runVMChecks(ctx, fsys, runCmd, goos, goarch, effectiveProfile, opts.Config, kvmPath)
+		rep.Scope = ReportScopeHost
+		return rep
 	}
 
 	if goos != "linux" {
 		if goos == "darwin" {
 			instance := resolveLimaInstance(opts.LimaInstance)
-			return runDarwinChecks(ctx, fsys, runCmd, goarch, opts.RuntimeProfile, instance, wslConfPath, keepaliveTask)
+			rep := runDarwinChecks(ctx, fsys, runCmd, goarch, opts.RuntimeProfile, instance, wslConfPath, keepaliveTask)
+			rep.Scope = ReportScopeHost
+			return rep
 		}
-		return BuildReport([]CheckResult{
+		rep := BuildReport([]CheckResult{
 			{
 				Name:        "host_os",
 				Status:      StatusFail,
@@ -217,16 +274,28 @@ func Run(ctx context.Context, opts Options) Report {
 			checkWSLSystemd(fsys, false, wslConfPath),
 			checkWindowsKeepaliveTask(ctx, false, runCmd, keepaliveTask),
 		})
+		rep.Scope = ReportScopeHost
+		return rep
 	}
 
 	profile := opts.RuntimeProfile
 	if profile == "" && opts.Config != nil {
 		profile = opts.Config.EffectiveRuntimeProfile()
 	}
-	if profile == "" {
-		profile = config.RuntimeKataDragonball
-	}
 	wslActive := isWSL()
+	if profile == "" {
+		if wslActive {
+			kernel := ProbeKernel(ctx, fsys, runCmd, kernelReleasePath)
+			dockerFS := ProbeDockerFS(ctx, fsys, runCmd, daemonJSONPath, opts.DockerDataRoot)
+			if kernel.MeetsSysbox && dockerFS.Supported {
+				profile = config.RuntimeSysbox
+			} else {
+				profile = config.RuntimeKataDragonball
+			}
+		} else {
+			profile = config.RuntimeKataDragonball
+		}
+	}
 	usesDirectEgress := opts.Config != nil && opts.Config.UsesDirectEgress()
 
 	var checks []CheckResult
@@ -267,7 +336,62 @@ func Run(ctx context.Context, opts Options) Report {
 	if usesDirectEgress {
 		checks = append(checks, checkDirectEgressFirewall(ctx, runCmd))
 	}
-	return BuildReport(checks)
+	rep := BuildReport(checks)
+	rep.Scope = ReportScopeHost
+	return rep
+}
+
+func runContainerModeChecks(fsys FS, ci ContainerInfo) Report {
+	ciCopy := ci
+	detail := fmt.Sprintf("running in container mode (signal: %s)", ci.Signal)
+	if ci.Runtime != "" {
+		detail = fmt.Sprintf("running in container mode (runtime: %s, signal: %s)", ci.Runtime, ci.Signal)
+	}
+	checks := []CheckResult{
+		{
+			Name:   "execution_context",
+			Status: StatusInfo,
+			Detail: detail,
+		},
+		{
+			Name:        "host_checks",
+			Status:      StatusSkip,
+			Detail:      "skipped in container mode; run on host for full check",
+			Remediation: "Run ci-runners doctor on the host or pass --force-host to force host checks.",
+		},
+		checkDockerSocket(fsys),
+	}
+	rep := BuildReport(checks)
+	rep.Scope = ReportScopeContainer
+	rep.Container = &ciCopy
+	rep.HostChecksSkipped = true
+	return rep
+}
+
+func checkDockerSocket(fsys FS) CheckResult {
+	const name = "docker_socket"
+	const sockPath = "/var/run/docker.sock"
+	if _, err := fsys.Stat(sockPath); err != nil {
+		return CheckResult{
+			Name:        name,
+			Status:      StatusFail,
+			Detail:      fmt.Sprintf("%s not found: %v", sockPath, err),
+			Remediation: "Mount /var/run/docker.sock into the container and set DOCKER_GID to the host docker group ID.",
+		}
+	}
+	if err := fsys.OpenRW(sockPath); err != nil {
+		return CheckResult{
+			Name:        name,
+			Status:      StatusFail,
+			Detail:      fmt.Sprintf("%s is not readable and writable: %v", sockPath, err),
+			Remediation: "Match DOCKER_GID to the host docker group owning /var/run/docker.sock (for example: stat -c '%g' /var/run/docker.sock).",
+		}
+	}
+	return CheckResult{
+		Name:   name,
+		Status: StatusPass,
+		Detail: fmt.Sprintf("%s exists and is readable/writable", sockPath),
+	}
 }
 
 // BuildReport computes OK from a slice of CheckResult items.
@@ -295,7 +419,11 @@ func FormatReport(w io.Writer, r Report) {
 		}
 	}
 	if r.OK {
-		_, _ = fmt.Fprintln(w, "overall: READY")
+		if r.Scope == ReportScopeContainer {
+			_, _ = fmt.Fprintln(w, "overall: READY (container mode; host checks skipped — run on host for full check)")
+		} else {
+			_, _ = fmt.Fprintln(w, "overall: READY")
+		}
 	} else {
 		_, _ = fmt.Fprintln(w, "overall: NOT READY")
 	}
