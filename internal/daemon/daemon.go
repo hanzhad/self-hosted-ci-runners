@@ -864,7 +864,16 @@ func (d *Daemon) RunOnce(ctx context.Context) (time.Duration, error) {
 			owner, repoName, _ := strings.Cut(sp.Repo, "/")
 			var token string
 			if d.tokens != nil && owner != "" {
-				if tok, tokErr := d.tokens.GetToken(owner); tokErr == nil {
+				var tok string
+				var tokErr error
+				if gitTP, ok := d.tokens.(auth.GitReadTokenProvider); ok {
+					tok, tokErr = gitTP.GetGitReadToken(owner, repoName)
+				} else {
+					tok, tokErr = d.tokens.GetToken(owner)
+				}
+				if tokErr != nil {
+					d.logf("git-seed: token unavailable for %s/%s (pod=%s), continuing without seed: %v", owner, repoName, sp.RunnerName, tokErr)
+				} else {
 					token = tok
 				}
 			}

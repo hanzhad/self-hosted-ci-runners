@@ -19,6 +19,9 @@ import (
 
 var slugPartRE = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
 
+// ErrRepoNotFoundOrUnauthorized indicates git fetch failed due to missing repository access or authentication.
+var ErrRepoNotFoundOrUnauthorized = errors.New("repository not found or unauthorized")
+
 // Mirror maintains host-side bare git mirrors updated under a per-repo WLock
 // and exported one-way under RLock into per-pod scratch directories.
 type Mirror struct {
@@ -189,6 +192,9 @@ func (m *Mirror) syncFromURL(ctx context.Context, owner, repo, remoteURL, remote
 		"+refs/tags/*:refs/tags/*",
 	)
 	if err != nil {
+		if isRepoNotFoundOrUnauthorized(err.Error()) {
+			return fmt.Errorf("git fetch %s/%s: %w: %w", owner, repo, ErrRepoNotFoundOrUnauthorized, err)
+		}
 		return fmt.Errorf("git fetch %s/%s: %w", owner, repo, err)
 	}
 
@@ -196,6 +202,12 @@ func (m *Mirror) syncFromURL(ctx context.Context, owner, repo, remoteURL, remote
 	_ = os.RemoveAll(filepath.Join(mirrorDir, "hooks"))
 	m.ensureValidHead(ctx, mirrorDir, env)
 	return nil
+}
+
+func isRepoNotFoundOrUnauthorized(msg string) bool {
+	return strings.Contains(msg, "Repository not found") ||
+		strings.Contains(msg, "Authentication failed") ||
+		strings.Contains(msg, "could not read Username")
 }
 
 func (m *Mirror) ensureValidHead(ctx context.Context, mirrorDir string, env []string) {

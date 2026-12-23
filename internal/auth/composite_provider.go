@@ -11,7 +11,18 @@ import (
 // ErrTokenNotFound indicates a TokenProvider has no credential configured for the requested owner.
 var ErrTokenNotFound = errors.New("token not found")
 
-var _ TokenProvider = (*CompositeTokenProvider)(nil)
+// ErrGitReadPermissionMissing indicates a credential lacks repository read permission for git-seed.
+var ErrGitReadPermissionMissing = errors.New("credential lacks repository read permission for git-seed")
+
+// GitReadTokenProvider supplies tokens verified to have repository read permission for git-seed.
+type GitReadTokenProvider interface {
+	GetGitReadToken(owner, repo string) (string, error)
+}
+
+var (
+	_ TokenProvider        = (*CompositeTokenProvider)(nil)
+	_ GitReadTokenProvider = (*CompositeTokenProvider)(nil)
+)
 
 // CompositeTokenProvider chains multiple TokenProvider implementations in priority order.
 type CompositeTokenProvider struct{ providers []TokenProvider }
@@ -48,6 +59,36 @@ func (c *CompositeTokenProvider) GetToken(owner string) (string, error) {
 		}
 	}
 	return "", fmt.Errorf("no token provider supplied a token for owner %q: %w", owner, errors.Join(errs...))
+}
+
+// GetGitReadToken returns the first non-empty token authorized for git read operations.
+// It prefers providers implementing GitReadTokenProvider and falls through on missing
+// git-read permissions or non-fatal missing-token errors while stopping on fatal errors.
+func (c *CompositeTokenProvider) GetGitReadToken(owner, repo string) (string, error) {
+	if len(c.providers) == 0 {
+		return "", fmt.Errorf("no token providers configured for %s/%s", owner, repo)
+	}
+	var errs []error
+	for _, p := range c.providers {
+		var tok string
+		var err error
+		if gp, ok := p.(GitReadTokenProvider); ok {
+			tok, err = gp.GetGitReadToken(owner, repo)
+		} else {
+			tok, err = p.GetToken(owner)
+		}
+		if err == nil && strings.TrimSpace(tok) != "" {
+			return tok, nil
+		}
+		if err == nil {
+			errs = append(errs, ErrTokenNotFound)
+		} else if isFatalTokenProviderError(err) {
+			return "", err
+		} else {
+			errs = append(errs, err)
+		}
+	}
+	return "", fmt.Errorf("no token provider supplied a git-read token for %s/%s: %w", owner, repo, errors.Join(errs...))
 }
 
 // ListOwners merges owner metadata across providers, keeping the first entry on duplicates.

@@ -222,8 +222,16 @@ func (m *LocalGitSeedManager) Prepare(ctx context.Context, podName, owner, repo,
 	if err := os.MkdirAll(podScratchDir, 0o755); err != nil {
 		return "", fmt.Errorf("create pod scratch dir: %w", err)
 	}
+	if strings.TrimSpace(token) == "" {
+		m.warnf("git-seed: no token available for %s/%s (pod=%s), skipping mirror sync and continuing without seed", owner, repo, podName)
+		return m.hostScratchPath(podName), nil
+	}
 	if err := m.mirror.Sync(ctx, owner, repo, token); err != nil {
-		m.warnf("git-seed: mirror sync failed for %s/%s (pod=%s), continuing without seed: %v", owner, repo, podName, err)
+		if errors.Is(err, gitmirror.ErrRepoNotFoundOrUnauthorized) {
+			m.warnf("git-seed: mirror sync failed for %s/%s (pod=%s), verify credential repository read access and permissions, continuing without seed: %v", owner, repo, podName, err)
+		} else {
+			m.warnf("git-seed: mirror sync failed for %s/%s (pod=%s), continuing without seed: %v", owner, repo, podName, err)
+		}
 		return m.hostScratchPath(podName), nil
 	}
 	if _, err := m.mirror.ExportSeed(ctx, owner, repo, podScratchDir); err != nil {
