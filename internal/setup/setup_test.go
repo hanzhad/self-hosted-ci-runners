@@ -142,6 +142,7 @@ func TestRunNonWSLSkipsKeepaliveTask(t *testing.T) {
 	r := Run(context.Background(), Options{
 		VerifyRuntimeTmpfs: func(string, uint32, uint32) error { return nil },
 		GOOS:               "linux",
+		RuntimeProfile:     config.RuntimeKataDragonball,
 		FS:                 newReadyFakeFS(),
 		RunCmd:             readyRunner,
 		IsWSL:              func() bool { return false },
@@ -165,7 +166,7 @@ func TestRunKVMFailures(t *testing.T) {
 	t.Run("missing", func(t *testing.T) {
 		fsys := newReadyFakeFS()
 		delete(fsys.stats, DefaultKVMPath)
-		r := Run(context.Background(), Options{GOOS: "linux", FS: fsys, RunCmd: readyRunner, IsWSL: func() bool { return false }})
+		r := Run(context.Background(), Options{GOOS: "linux", RuntimeProfile: config.RuntimeKataDragonball, FS: fsys, RunCmd: readyRunner, IsWSL: func() bool { return false }})
 		if r.OK {
 			t.Fatal("expected OK=false when /dev/kvm is missing")
 		}
@@ -178,7 +179,7 @@ func TestRunKVMFailures(t *testing.T) {
 	t.Run("permission_denied", func(t *testing.T) {
 		fsys := newReadyFakeFS()
 		fsys.openErr[DefaultKVMPath] = os.ErrPermission
-		r := Run(context.Background(), Options{GOOS: "linux", FS: fsys, RunCmd: readyRunner, IsWSL: func() bool { return false }})
+		r := Run(context.Background(), Options{GOOS: "linux", RuntimeProfile: config.RuntimeKataDragonball, FS: fsys, RunCmd: readyRunner, IsWSL: func() bool { return false }})
 		if r.OK {
 			t.Fatal("expected OK=false when /dev/kvm is not rw")
 		}
@@ -212,7 +213,7 @@ func TestRunWSLConfChecks(t *testing.T) {
 func TestRunDockerDaemonJSONChecks(t *testing.T) {
 	fsys := newReadyFakeFS()
 	fsys.files[DefaultDockerDaemonJSONPath] = `{"runtimes":{"runc":{"path":"/usr/bin/runc"}}}`
-	r := Run(context.Background(), Options{GOOS: "linux", FS: fsys, RunCmd: readyRunner, IsWSL: func() bool { return false }})
+	r := Run(context.Background(), Options{GOOS: "linux", RuntimeProfile: config.RuntimeKataDragonball, FS: fsys, RunCmd: readyRunner, IsWSL: func() bool { return false }})
 	if r.OK {
 		t.Fatal("expected OK=false when kata runtime is absent")
 	}
@@ -223,7 +224,7 @@ func TestRunDockerDaemonJSONChecks(t *testing.T) {
 
 	// Runtime keyed directly on shim name should also pass.
 	fsys.files[DefaultDockerDaemonJSONPath] = `{"runtimes":{"io.containerd.kata-rs.v2":{}}}`
-	r = Run(context.Background(), Options{GOOS: "linux", FS: fsys, RunCmd: readyRunner, IsWSL: func() bool { return false }})
+	r = Run(context.Background(), Options{GOOS: "linux", RuntimeProfile: config.RuntimeKataDragonball, FS: fsys, RunCmd: readyRunner, IsWSL: func() bool { return false }})
 	c = findCheck(t, r, "docker_kata_runtime")
 	if c.Status != StatusPass {
 		t.Fatalf("expected pass when shim name is key, got %+v", c)
@@ -241,7 +242,7 @@ default_maxvcpus = 0
 default_maxmemory = 4096
 default_maxvcpus = 0
 `
-	r := Run(context.Background(), Options{GOOS: "linux", FS: fsys, RunCmd: readyRunner, IsWSL: func() bool { return false }})
+	r := Run(context.Background(), Options{GOOS: "linux", RuntimeProfile: config.RuntimeKataDragonball, FS: fsys, RunCmd: readyRunner, IsWSL: func() bool { return false }})
 	if r.OK {
 		t.Fatal("expected OK=false when default_maxmemory != 0")
 	}
