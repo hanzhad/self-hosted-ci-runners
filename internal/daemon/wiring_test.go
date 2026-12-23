@@ -459,6 +459,29 @@ func TestDockerPodNetworkManagerAllocateReleaseAndSweep(t *testing.T) {
 	}
 }
 
+type composeVolumeMount struct {
+	Short  string
+	Type   string `yaml:"type"`
+	Source string `yaml:"source"`
+	Target string `yaml:"target"`
+	Bind   *struct {
+		CreateHostPath *bool `yaml:"create_host_path"`
+	} `yaml:"bind"`
+}
+
+func (m *composeVolumeMount) UnmarshalYAML(value *yaml.Node) error {
+	if value.Kind == yaml.ScalarNode {
+		return value.Decode(&m.Short)
+	}
+	type rawMount composeVolumeMount
+	var rm rawMount
+	if err := value.Decode(&rm); err != nil {
+		return err
+	}
+	*m = composeVolumeMount(rm)
+	return nil
+}
+
 func TestDockerComposeWiring(t *testing.T) {
 	raw, err := os.ReadFile(filepath.Join("..", "..", "docker-compose.yml"))
 	if err != nil {
@@ -471,12 +494,13 @@ func TestDockerComposeWiring(t *testing.T) {
 				Context    string `yaml:"context"`
 				Dockerfile string `yaml:"dockerfile"`
 			} `yaml:"build"`
-			ContainerName string            `yaml:"container_name"`
-			Command       []string          `yaml:"command"`
-			Environment   map[string]string `yaml:"environment"`
-			Volumes       []string          `yaml:"volumes"`
-			DependsOn     []string          `yaml:"depends_on"`
-			Networks      []string          `yaml:"networks"`
+			ContainerName string               `yaml:"container_name"`
+			Command       []string             `yaml:"command"`
+			Environment   map[string]string    `yaml:"environment"`
+			Tmpfs         []string             `yaml:"tmpfs"`
+			Volumes       []composeVolumeMount `yaml:"volumes"`
+			DependsOn     []string             `yaml:"depends_on"`
+			Networks      []string             `yaml:"networks"`
 		} `yaml:"services"`
 		Networks map[string]struct {
 			Driver     string            `yaml:"driver"`
@@ -568,7 +592,7 @@ func TestDockerComposeWiring(t *testing.T) {
 
 	regVol := ""
 	for _, v := range reg.Volumes {
-		src, dst, hasColon := strings.Cut(v, ":")
+		src, dst, hasColon := strings.Cut(v.Short, ":")
 		if hasColon && dst == "/var/lib/registry" {
 			regVol = src
 			break
@@ -578,22 +602,46 @@ func TestDockerComposeWiring(t *testing.T) {
 		t.Fatalf("registry must mount a volume at /var/lib/registry, got %v", reg.Volumes)
 	}
 
+	for _, tm := range orch.Tmpfs {
+		if strings.Contains(tm, "/run/ci-runners") {
+			t.Fatalf("orchestrator must NOT mount /run/ci-runners as tmpfs, got %q", tm)
+		}
+	}
+	for _, v := range append(slices.Clone(egress.Volumes), reg.Volumes...) {
+		if strings.Contains(v.Short, "/run/ci-runners") || v.Target == "/run/ci-runners" {
+			t.Fatalf("egress/registry must NOT mount /run/ci-runners, got %+v", v)
+		}
+	}
+
 	foundConfigBind := false
 	foundStateBind := false
 	foundRegMount := false
+	foundRuntimeBind := false
 	for _, v := range orch.Volumes {
-		if strings.Contains(v, "ci-runner-cache") || strings.Contains(v, "/mnt/cache") {
-			t.Fatalf("orchestrator must NOT mount ci-runner-cache directly, got %q", v)
+		if v.Short != "" {
+			if strings.Contains(v.Short, "ci-runner-cache") || strings.Contains(v.Short, "/mnt/cache") {
+				t.Fatalf("orchestrator must NOT mount ci-runner-cache directly, got %q", v.Short)
+			}
+			if v.Short == "${CI_RUNNERS_CONFIG_DIR:-./config}:/etc/ci-runners:ro" {
+				foundConfigBind = true
+			}
+			if v.Short == "${CI_RUNNERS_STATE_DIR:-/var/lib/ci-runners}:/var/lib/ci-runners" {
+				foundStateBind = true
+			}
+			src, dst, hasColon := strings.Cut(v.Short, ":")
+			if hasColon && src == regVol && dst == regCacheDir {
+				foundRegMount = true
+			}
+			continue
 		}
-		if v == "${CI_RUNNERS_CONFIG_DIR:-./config}:/etc/ci-runners:ro" {
-			foundConfigBind = true
-		}
-		if v == "${CI_RUNNERS_STATE_DIR:-/var/lib/ci-runners}:/var/lib/ci-runners" {
-			foundStateBind = true
-		}
-		src, dst, hasColon := strings.Cut(v, ":")
-		if hasColon && src == regVol && dst == regCacheDir {
-			foundRegMount = true
+		if v.Type == "bind" && v.Target == "/run/ci-runners" {
+			if v.Source != "${CI_RUNNERS_RUN_DIR:-/run/ci-runners}" {
+				t.Fatalf("orchestrator /run/ci-runners bind source = %q, want ${CI_RUNNERS_RUN_DIR:-/run/ci-runners}", v.Source)
+			}
+			if v.Bind == nil || v.Bind.CreateHostPath == nil || *v.Bind.CreateHostPath {
+				t.Fatalf("orchestrator /run/ci-runners bind mount must set bind.create_host_path: false, got %+v", v)
+			}
+			foundRuntimeBind = true
 		}
 	}
 	if !foundConfigBind {
@@ -601,6 +649,9 @@ func TestDockerComposeWiring(t *testing.T) {
 	}
 	if !foundStateBind {
 		t.Fatalf("orchestrator must bind mount ${CI_RUNNERS_STATE_DIR:-/var/lib/ci-runners}:/var/lib/ci-runners, got %v", orch.Volumes)
+	}
+	if !foundRuntimeBind {
+		t.Fatalf("orchestrator must bind mount ${CI_RUNNERS_RUN_DIR:-/run/ci-runners} to /run/ci-runners with create_host_path: false, got %v", orch.Volumes)
 	}
 	if orch.Environment["CI_RUNNERS_STATE_DIR"] != "${CI_RUNNERS_STATE_DIR:-/var/lib/ci-runners}" {
 		t.Fatalf("orchestrator CI_RUNNERS_STATE_DIR = %q, want ${CI_RUNNERS_STATE_DIR:-/var/lib/ci-runners}", orch.Environment["CI_RUNNERS_STATE_DIR"])
