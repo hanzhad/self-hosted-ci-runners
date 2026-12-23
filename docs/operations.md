@@ -6,11 +6,45 @@ This runbook covers multi-host setup, configuration, RAM-only PAT unlock, troubl
 
 Select one runtime profile for each independent machine (`1` to `10+` hosts):
 
-- `kata-dragonball`: WSL2 or Linux with `/dev/kvm` and Kata Containers `4.4.0`.
-- `sysbox`: Native Linux or VPS without KVM (`kernel >= 6.3`, `Sysbox >= 0.7.2`), or Apple M1/M2 via Lima.
+- `sysbox`: Default/recommended on WSL2 (`kernel >= 6.3` + `ext4`, `btrfs`, `zfs`, or `xfs` with `ftype=1`), native Linux/VPS (`Sysbox >= 0.7.2`), or Apple M1/M2 via Lima.
+- `kata-dragonball`: WSL2 fallback (`kernel < 6.3` or unsupported Docker `data-root` filesystem) or explicit `--profile kata-dragonball` override with `/dev/kvm` and Kata Containers `4.4.0`.
 - `kata-vz`: Apple M3/M4 macOS (`darwin`) via Lima `vz`.
 
-### WSL2 + Kata 4.4.0 (`kata-dragonball`)
+### WSL2 + Sysbox (Recommended, kernel >= 6.3)
+
+`scripts/install.sh` selects `sysbox` automatically on WSL2 when the kernel is `6.3` or newer and the Docker `data-root` filesystem is `ext4`, `btrfs`, `zfs`, or `xfs` with `ftype=1`. Compared with `kata-dragonball`, `sysbox` delivers roughly `28-40x` faster small I/O and `2.5x` faster `fork/exec`.
+
+> [!WARNING]
+> Do not run `docker rm -f` to satisfy the `sysbox-ce` `postinst` script. Stop Docker before running `dpkg --configure -a` so existing containers stay intact.
+
+1. Verify systemd is enabled in `/etc/wsl.conf`:
+
+```ini
+[boot]
+systemd=true
+```
+
+2. Run `wsl --shutdown` in PowerShell if you changed `/etc/wsl.conf`.
+3. Install `sysbox-ce` safely with `scripts/install.sh --sysbox-deb <path>`, or run the sequence manually:
+
+```sh
+sudo cp -p /etc/docker/daemon.json /etc/docker/daemon.json.bak
+sudo DEBIAN_FRONTEND=noninteractive dpkg --unpack ./sysbox-ce.deb
+sudo systemctl stop docker.socket docker.service
+sudo DEBIAN_FRONTEND=noninteractive dpkg --configure -a
+sudo systemctl start docker.socket docker.service
+```
+
+4. Register the `ci-runner keepalive` scheduled task once from PowerShell if needed:
+
+```powershell
+.\windows\install-tasks.ps1
+```
+
+5. Install the firewall service below, then run `ci-runners setup --profile sysbox`.
+6. Pass `--profile kata-dragonball` to `scripts/install.sh` if you want to stay on Kata micro-VMs.
+
+### WSL2 + Kata 4.4.0 (Fallback / Override, `kata-dragonball`)
 
 1. Add `nestedVirtualization=true` under `[wsl2]` in `%USERPROFILE%\.wslconfig`.
 2. Add `[boot]` and `systemd=true` to `/etc/wsl.conf`.
@@ -145,7 +179,9 @@ slots:
 4. Run `grep <binary> sha256sums.txt | sha256sum -c -` if `sha256sum` rejects `--ignore-missing`.
 5. Run `chmod +x <binary>` to grant execute permission.
 6. Run `scripts/install.sh --bin-path <path>` to install the host binary.
-7. Add `--guest-bin-path <linux-arm64-path>` on macOS to install the Linux `arm64` guest binary.
+7. Add `--sysbox-deb <path>` on Linux or WSL2 (`sysbox` profile) to safely unpack, stop Docker, configure, and restore Docker units with rollback on failure.
+8. Add `--profile kata-dragonball` on WSL2 to override automatic `sysbox` selection.
+9. Add `--guest-bin-path <linux-arm64-path>` on macOS to install the Linux `arm64` guest binary.
 
 ### Prebuilt GHCR Container Startup
 
@@ -309,6 +345,8 @@ Every runner job exports `CI_RUNNERS_EGRESS_MODE` (`allowlist` or `direct`) and 
 | Playwright or Chromium tests time out on mocked domains | Chromium inherits `HTTP_PROXY`/`HTTPS_PROXY` in `allowlist` mode and routes mocked hosts to `ci-egress`. | Add mocked hosts to `NO_PROXY`, unset proxy vars in launch options, or switch repo to `direct`. |
 | HTTP `403 Forbidden` with `X-CI-Egress-Block: allowlist` | `ci-egress` rejected a disallowed port or private IP range in `allowlist` mode. | Allow the host/port if supported, or switch the repository to `egress_mode: direct`. |
 | Daemon refuses `direct` pod with `cidirect0` error | Fail-closed check found missing `cidirect0` network or missing `CI-RUNNERS-INPUT`/`DOCKER-USER` firewall rules. | Run `sudo ci-runners setup --install-firewall` and verify with `ci-runners doctor`. |
+| `sysbox-ce` `postinst` exits `1` complaining about existing containers | Docker was still running during `dpkg --configure`, so `sysbox-ce` refused to mutate `daemon.json`. | Unpack first, stop `docker.socket` and `docker.service`, run `dpkg --configure -a`, then restart Docker (or use `scripts/install.sh --sysbox-deb <path>`). Never run `docker rm -f`. |
+| `ci-runners doctor` skips host runtime checks inside container | Container-mode `ci-runners doctor` validates `config.yaml` and `/health` without inspecting host systemd or `/etc/docker/daemon.json`. | Run `ci-runners doctor` directly on the host to verify `sysbox-runc`, `/dev/kvm`, and firewall rules. |
 
 ### Inner `docker compose` Services and `NO_PROXY`
 

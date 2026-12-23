@@ -39,6 +39,8 @@ flowchart LR
 5. Pipe your fine-grained PAT into `ci-runners unlock --owner <owner> --stdin`.
 6. Run `ci-runners status` and `ci-runners doctor` to verify daemon readiness.
 
+Run `ci-runners doctor` on the host to inspect host runtime checks (`sysbox-runc`, `/dev/kvm`, firewall, and `daemon.json`). Inside the `orchestrator` container, `ci-runners doctor` runs container-mode checks only (config validation and `/health` reachability).
+
 On macOS (`darwin`), `ci-runners unlock --stdin` forwards stdin into the Lima VM via `limactl shell`. On Linux or VPS hosts using [`pin-vault`](https://github.com/hanzhad/pin-vault), pass `--unwrap` with `PIN_VAULT_WRAP` set.
 
 Existing workflows with `runs-on: self-hosted` route to `big` slots by default. You do not need to edit workflow files. Read [Optimizing CI Jobs](docs/optimizing-jobs.md) to configure slot classes, host tags, and multi-host priority.
@@ -59,7 +61,9 @@ GHCR hosts multi-arch images for `orchestrator`, `egress`, and `runner`.
 4. Run `grep <binary> sha256sums.txt | sha256sum -c -` if your `sha256sum` lacks `--ignore-missing`.
 5. Run `chmod +x <binary>` to make the binary executable.
 6. Run `scripts/install.sh --bin-path <path>` to install the CLI binary.
-7. Pass `--guest-bin-path <linux-arm64-path>` on macOS to stage the Linux `arm64` guest binary.
+7. Pass `--sysbox-deb <path>` on Linux or WSL2 (`sysbox` profile) to unpack and configure a local `sysbox-ce` `.deb` safely without removing containers.
+8. Pass `--profile kata-dragonball` to override the auto-selected WSL2 `sysbox` profile.
+9. Pass `--guest-bin-path <linux-arm64-path>` on macOS to stage the Linux `arm64` guest binary.
 
 ### Prebuilt GHCR Container Images
 
@@ -95,9 +99,9 @@ See [Architecture](docs/architecture.md) and [Operations Runbook](docs/operation
 
 | Profile | OCI Runtime | Target Hosts | Notes |
 | --- | --- | --- | --- |
-| `kata-dragonball` | `io.containerd.kata-rs.v2` | WSL2 and Linux with `/dev/kvm` | Default profile; sparse ext4 ephemeral disk per micro-VM |
+| `sysbox` | `sysbox-runc` | Default/recommended on WSL2 (`kernel >= 6.3` + `ext4`/`btrfs`/`zfs`/`xfs ftype=1`) and Linux/VPS; Apple M1/M2 via Lima `vz` | `28-40x` faster small I/O and `2.5x` faster `fork/exec` vs `kata-dragonball`; Sysbox `>= 0.7.2` |
+| `kata-dragonball` | `io.containerd.kata-rs.v2` | WSL2 fallback (`kernel < 6.3` or unsupported FS) and explicit `--profile kata-dragonball` override with `/dev/kvm` | Sparse ext4 ephemeral disk per micro-VM |
 | `kata-vz` | `io.containerd.kata.v2` | Apple M3/M4 macOS (`darwin`) via Lima `vz` | Nested virtualization with `mounts: []` |
-| `sysbox` | `sysbox-runc` | Linux/VPS without KVM; Apple M1/M2 via Lima `vz` | Kernel `>= 6.3`, Sysbox `>= 0.7.2`, userns overlays |
 
 ## Runner Slot Classes and Guardrails
 
