@@ -27,6 +27,8 @@ func ParseContainerInspect(raw []byte) (ContainerSpec, error) {
 		HostConfig struct {
 			RestartPolicy                                      struct{ Name string }
 			Privileged, ReadonlyRootfs                         bool
+			Init                                               *bool
+			PortBindings                                       map[string][]PortBinding
 			CapAdd, CapDrop, SecurityOpt, GroupAdd, ExtraHosts []string
 			Tmpfs                                              map[string]string
 		}
@@ -44,7 +46,7 @@ func ParseContainerInspect(raw []byte) (ContainerSpec, error) {
 		return ContainerSpec{}, fmt.Errorf("parse docker inspect: %v (len=%d)", err, len(arr))
 	}
 	r, cfg, hc := arr[0], arr[0].Config, arr[0].HostConfig
-	spec := ContainerSpec{ID: r.ID, Name: strings.TrimPrefix(r.Name, "/"), Image: r.Image, ConfigImage: cfg.Image, Entrypoint: cfg.Entrypoint, Cmd: cfg.Cmd, User: cfg.User, Env: cfg.Env, Labels: cfg.Labels, RestartPolicy: hc.RestartPolicy.Name, Privileged: hc.Privileged, ReadonlyRootfs: hc.ReadonlyRootfs, CapAdd: hc.CapAdd, CapDrop: hc.CapDrop, SecurityOpt: hc.SecurityOpt, GroupAdd: hc.GroupAdd, Tmpfs: hc.Tmpfs, ExtraHosts: hc.ExtraHosts, Mounts: r.Mounts, Running: r.State.Running, Restarting: r.State.Restarting}
+	spec := ContainerSpec{ID: r.ID, Name: strings.TrimPrefix(r.Name, "/"), Image: r.Image, ConfigImage: cfg.Image, Entrypoint: cfg.Entrypoint, Cmd: cfg.Cmd, User: cfg.User, Env: cfg.Env, Labels: cfg.Labels, RestartPolicy: hc.RestartPolicy.Name, Privileged: hc.Privileged, ReadonlyRootfs: hc.ReadonlyRootfs, Init: hc.Init != nil && *hc.Init, PortBindings: hc.PortBindings, CapAdd: hc.CapAdd, CapDrop: hc.CapDrop, SecurityOpt: hc.SecurityOpt, GroupAdd: hc.GroupAdd, Tmpfs: hc.Tmpfs, ExtraHosts: hc.ExtraHosts, Mounts: r.Mounts, Running: r.State.Running, Restarting: r.State.Restarting}
 	if _, ps, err := net.SplitHostPort(parseFlagValue(cfg.Cmd, "--control-addr")); err == nil {
 		spec.ControlPort, _ = strconv.Atoi(ps)
 	}
@@ -129,6 +131,13 @@ func appendMountsAndLabels(args []string, mounts []MountSpec, labels map[string]
 	for _, m := range mounts {
 		if m.Type == "bind" {
 			args = append(args, "-v", m.Source+":"+m.Destination+":"+map[bool]string{true: "rw", false: "ro"}[m.RW])
+		} else if m.Type == "volume" {
+			src := m.Name
+			if src == "" && !strings.HasPrefix(m.Source, "/") {
+				src = m.Source
+			}
+			s := "type=volume,destination=" + m.Destination + map[bool]string{true: ",source=" + src}[src != ""] + map[bool]string{true: ",readonly"}[!m.RW]
+			args = append(args, "--mount", s)
 		} else if m.Type != "" {
 			s := "type=" + m.Type + ",destination=" + m.Destination + map[bool]string{true: ",source=" + m.Source}[m.Source != ""] + map[bool]string{true: ",readonly"}[!m.RW]
 			args = append(args, "--mount", s)
@@ -340,11 +349,17 @@ func Run(ctx context.Context, opts Options) Result {
 	resume()
 	return res
 }
+func wrapDockerErr(err error, stderr []byte) error {
+	if msg := strings.TrimSpace(string(stderr)); msg != "" {
+		return fmt.Errorf("%s: %w", msg, err)
+	}
+	return err
+}
 func replaceContainer(ctx context.Context, opts Options, spec ContainerSpec, newImage string, check func(context.Context) error, res *Result) error {
 	backup := fmt.Sprintf("%s-backup-%d", spec.Name, time.Now().UnixNano())
 	_, _, _ = opts.Runner.Run(ctx, "docker", "stop", "--time", "15", spec.Name)
-	if _, _, err := opts.Runner.Run(ctx, "docker", "rename", spec.Name, backup); err != nil {
-		return fmt.Errorf("rename %s: %w", spec.Name, err)
+	if _, stderr, err := opts.Runner.Run(ctx, "docker", "rename", spec.Name, backup); err != nil {
+		return fmt.Errorf("rename %s: %w", spec.Name, wrapDockerErr(err, stderr))
 	}
 	rb := func(op string, cause error) error {
 		if !opts.NoRollback || op == "start" {
@@ -360,18 +375,18 @@ func replaceContainer(ctx context.Context, opts Options, spec ContainerSpec, new
 		}
 		return fmt.Errorf("%s %s: %w", op, spec.Name, cause)
 	}
-	if _, _, err := opts.Runner.Run(ctx, "docker", buildRecreateArgs(spec, newImage)...); err != nil {
-		return rb("start", err)
+	if _, stderr, err := opts.Runner.Run(ctx, "docker", buildRecreateArgs(spec, newImage)...); err != nil {
+		return rb("start", wrapDockerErr(err, stderr))
 	}
 	if len(spec.Networks) > 1 {
 		for _, n := range spec.Networks[1:] {
 			na := append([]string{"network", "connect"}, map[bool][]string{true: {"--ip", n.StaticIPv4}}[n.StaticIPv4 != ""]...)
-			if _, _, err := opts.Runner.Run(ctx, "docker", append(na, n.Name, spec.Name)...); err != nil {
-				return rb("network", err)
+			if _, stderr, err := opts.Runner.Run(ctx, "docker", append(na, n.Name, spec.Name)...); err != nil {
+				return rb("network", wrapDockerErr(err, stderr))
 			}
 		}
-		if _, _, err := opts.Runner.Run(ctx, "docker", "start", spec.Name); err != nil {
-			return rb("start", err)
+		if _, stderr, err := opts.Runner.Run(ctx, "docker", "start", spec.Name); err != nil {
+			return rb("start", wrapDockerErr(err, stderr))
 		}
 	}
 	if err := waitUntil(ctx, opts.HealthTimeout, opts.PollInterval, check); err != nil {
@@ -417,6 +432,20 @@ func buildRecreateArgs(spec ContainerSpec, newImage string) []string {
 	}
 	args = append(args, map[bool][]string{true: {"--privileged"}}[spec.Privileged]...)
 	args = append(args, map[bool][]string{true: {"--read-only"}}[spec.ReadonlyRootfs]...)
+	if spec.Init {
+		args = append(args, "--init")
+	}
+	for _, containerPort := range sortedKeys(spec.PortBindings) {
+		for _, b := range spec.PortBindings[containerPort] {
+			if b.HostIP != "" && b.HostPort != "" {
+				args = append(args, "-p", b.HostIP+":"+b.HostPort+":"+containerPort)
+			} else if b.HostPort != "" {
+				args = append(args, "-p", b.HostPort+":"+containerPort)
+			} else {
+				args = append(args, "-p", containerPort)
+			}
+		}
+	}
 	if len(spec.Networks) > 0 {
 		args = append(args, "--network", spec.Networks[0].Name)
 		args = append(args, map[bool][]string{true: {"--ip", spec.Networks[0].StaticIPv4}}[spec.Networks[0].StaticIPv4 != ""]...)

@@ -36,22 +36,27 @@ type CommandRunner interface {
 type VerifyTmpfsFunc func(path string, uid, gid uint32) error
 type DialFunc func(ctx context.Context, network, address string) (net.Conn, error)
 type MountSpec struct {
-	Type, Source, Destination, Mode string
-	RW                              bool
+	Type, Name, Source, Destination, Mode string
+	RW                                    bool
+}
+type PortBinding struct {
+	HostIP   string `json:"HostIp"`
+	HostPort string `json:"HostPort"`
 }
 type NetworkSpec struct {
 	Name, IPv4Address, StaticIPv4 string
 	Aliases                       []string
 }
 type ContainerSpec struct {
-	ID, Name, Image, ConfigImage, User, RestartPolicy string
-	Entrypoint, Cmd, Env, CapAdd, CapDrop             []string
-	SecurityOpt, GroupAdd, ExtraHosts                 []string
-	Labels, Tmpfs                                     map[string]string
-	Privileged, ReadonlyRootfs, Running, Restarting   bool
-	Mounts                                            []MountSpec
-	Networks                                          []NetworkSpec
-	ControlPort                                       int
+	ID, Name, Image, ConfigImage, User, RestartPolicy     string
+	Entrypoint, Cmd, Env, CapAdd, CapDrop                 []string
+	SecurityOpt, GroupAdd, ExtraHosts                     []string
+	Labels, Tmpfs                                         map[string]string
+	Privileged, ReadonlyRootfs, Init, Running, Restarting bool
+	PortBindings                                          map[string][]PortBinding
+	Mounts                                                []MountSpec
+	Networks                                              []NetworkSpec
+	ControlPort                                           int
 }
 type RunnerImageResolution struct {
 	Image, Source string
