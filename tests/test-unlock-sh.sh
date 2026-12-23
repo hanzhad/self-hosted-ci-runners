@@ -316,5 +316,14 @@ MOCK_CIRUNNERS_RC=17
 run_unlock "${TOKEN}"$'\n' --direct
 assert_check "direct ci-runners failure exit code propagates" rc_eq 17
 
+# ==============================================================================
+# 9. Bind-mounted /run/ci-runners compatibility (preserves pat.d/ and secrets.d/)
+# ==============================================================================
+fresh
+run_unlock "${TOKEN}"$'
+'
+assert_check "unlock notice does not claim container restart wipes RAM-only PAT"   out_lacks "wiped on container restart"
+assert_check "unlock default mode still targets container stdin without touching secrets.d directly"   called '^docker exec -i ci-runners ci-runners unlock --stdin$'
+
 printf '\npassed: %d, failed: %d\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]
