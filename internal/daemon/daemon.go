@@ -94,6 +94,16 @@ func WithRunnerImage(image string) Option {
 	}
 }
 
+// WithFallbackRunnerImage sets the non-pinning fallback runner image (such as
+// CI_RUNNER_IMAGE) used when neither WithRunnerImage nor config.yaml runner_image is set.
+func WithFallbackRunnerImage(image string) Option {
+	return func(d *Daemon) {
+		if strings.TrimSpace(image) != "" {
+			d.fallbackRunnerImage = strings.TrimSpace(image)
+		}
+	}
+}
+
 // WithTokenProviderReloader configures a callback invoked when cfg.Forge changes
 // during config.yaml hot-reload to rebuild and atomically swap a ReloadableTokenProvider.
 func WithTokenProviderReloader(fn func(config.Config) (auth.TokenProvider, error)) Option {
@@ -214,6 +224,7 @@ type Daemon struct {
 	version                string
 	commit                 string
 	runnerImage            string
+	fallbackRunnerImage    string
 	runnerImagePinned      bool
 	tokenProviderReloader  func(config.Config) (auth.TokenProvider, error)
 	wakeCh                 chan struct{}
@@ -290,8 +301,12 @@ func NewDaemon(
 	for _, opt := range opts {
 		opt(d)
 	}
-	if !d.runnerImagePinned && strings.TrimSpace(cfg.RunnerImage) != "" {
-		d.runnerImage = strings.TrimSpace(cfg.RunnerImage)
+	if !d.runnerImagePinned {
+		if img := strings.TrimSpace(cfg.RunnerImage); img != "" {
+			d.runnerImage = img
+		} else if d.fallbackRunnerImage != "" {
+			d.runnerImage = d.fallbackRunnerImage
+		}
 	}
 	if d.sysinfo == nil {
 		d.sysinfo = NewSysInfoReader(cfg, d.logf)
@@ -1197,6 +1212,8 @@ func (d *Daemon) maybeReloadConfig() {
 	if !d.runnerImagePinned {
 		if img := strings.TrimSpace(mergedCfg.RunnerImage); img != "" {
 			d.runnerImage = img
+		} else if d.fallbackRunnerImage != "" {
+			d.runnerImage = d.fallbackRunnerImage
 		} else {
 			d.runnerImage = DefaultRunnerImage
 		}

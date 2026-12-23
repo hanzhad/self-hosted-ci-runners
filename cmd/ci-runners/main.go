@@ -273,24 +273,31 @@ func runDaemonCmd(args []string, stderr io.Writer) error {
 	if err != nil {
 		return fmt.Errorf("create forge client (%s): %w", provider.Name(), err)
 	}
-	effectiveImageOpt := ""
+	pinnedRunnerImage := ""
+	fallbackRunnerImage := ""
 	if runnerImageFlagSet && strings.TrimSpace(runnerImage) != "" {
-		effectiveImageOpt = strings.TrimSpace(runnerImage)
+		pinnedRunnerImage = strings.TrimSpace(runnerImage)
 		if strings.TrimSpace(cfg.RunnerImage) != "" {
-			logf("warning: --runner-image=%q overrides config.yaml runner_image=%q", effectiveImageOpt, cfg.RunnerImage)
+			logf("warning: --runner-image=%q overrides config.yaml runner_image=%q", pinnedRunnerImage, cfg.RunnerImage)
 		}
-	} else if strings.TrimSpace(cfg.RunnerImage) == "" && strings.TrimSpace(runnerImage) != "" {
-		// CI_RUNNER_IMAGE env fallback (when neither flag nor config.yaml sets runner_image).
-		effectiveImageOpt = strings.TrimSpace(runnerImage)
+	} else if strings.TrimSpace(runnerImage) != "" {
+		// CI_RUNNER_IMAGE env fallback (non-pinning; overridable by config.yaml reloads).
+		fallbackRunnerImage = strings.TrimSpace(runnerImage)
 	}
-	resolvedRunnerImage := effectiveImageOpt
+	resolvedRunnerImage := pinnedRunnerImage
 	if resolvedRunnerImage == "" {
 		resolvedRunnerImage = strings.TrimSpace(cfg.RunnerImage)
 	}
+	if resolvedRunnerImage == "" {
+		resolvedRunnerImage = fallbackRunnerImage
+	}
 	if cfg.EffectiveRuntimeProfile().IsVM() {
-		vmClient, vmOpts, vmErr := buildVMDaemonClientAndOptions(cfg, resolvedRunnerImage, logf)
+		vmClient, vmOpts, vmErr := buildVMDaemonClientAndOptions(cfg, pinnedRunnerImage, logf)
 		if vmErr != nil {
 			return vmErr
+		}
+		if fallbackRunnerImage != "" {
+			vmOpts = append(vmOpts, daemon.WithFallbackRunnerImage(fallbackRunnerImage))
 		}
 		if tokenReloader != nil {
 			vmOpts = append(vmOpts, daemon.WithTokenProviderReloader(tokenReloader))
@@ -310,7 +317,10 @@ func runDaemonCmd(args []string, stderr io.Writer) error {
 	if hostStateDir := strings.TrimSpace(os.Getenv("CI_RUNNERS_STATE_DIR")); hostStateDir != "" {
 		gitSeedMgr.WithHostScratchRoot(filepath.Join(hostStateDir, "scratch"))
 	}
-	opts := newDaemonOptions(cfg, effectiveImageOpt, logf, podNetMgr, gitSeedMgr)
+	opts := newDaemonOptions(cfg, pinnedRunnerImage, logf, podNetMgr, gitSeedMgr)
+	if fallbackRunnerImage != "" {
+		opts = append(opts, daemon.WithFallbackRunnerImage(fallbackRunnerImage))
+	}
 	if tokenReloader != nil {
 		opts = append(opts, daemon.WithTokenProviderReloader(tokenReloader))
 	}
