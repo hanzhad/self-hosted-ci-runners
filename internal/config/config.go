@@ -104,6 +104,7 @@ type VMConfig struct {
 type Config struct {
 	HostTag                 string                `yaml:"host_tag"`
 	RuntimeProfile          RuntimeProfile        `yaml:"runtime_profile"`
+	RunnerImage             string                `yaml:"runner_image,omitempty"`
 	VM                      VMConfig              `yaml:"vm,omitempty"`
 	EgressMode              EgressMode            `yaml:"egress_mode,omitempty"`
 	RepoEgressModes         map[string]EgressMode `yaml:"repo_egress_modes,omitempty"`
@@ -131,8 +132,10 @@ type Config struct {
 }
 
 var (
-	ownerRe = regexp.MustCompile(`^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?$`)
-	repoRe  = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
+	ownerRe       = regexp.MustCompile(`^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?$`)
+	repoRe        = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
+	imageTagRe    = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$`)
+	imageDigestRe = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
 )
 
 // ResolvePaths computes default XDG and container runtime paths from the environment.
@@ -566,6 +569,9 @@ func (c Config) Validate() error {
 	if c.RuntimeProfile != "" && !c.RuntimeProfile.IsValid() {
 		errs = append(errs, fmt.Errorf("invalid runtime_profile %q", c.RuntimeProfile))
 	}
+	if c.RunnerImage != "" && !validRunnerImage(c.RunnerImage) {
+		errs = append(errs, fmt.Errorf("invalid runner_image %q", c.RunnerImage))
+	}
 	if c.VM.BaseImage != "" && !validVMBaseImage(c.VM.BaseImage) {
 		errs = append(errs, fmt.Errorf("invalid vm.base_image %q", c.VM.BaseImage))
 	}
@@ -718,6 +724,49 @@ func (c Config) Validate() error {
 	}
 
 	return errors.Join(errs...)
+}
+
+func validRunnerImage(s string) bool {
+	if s == "" || strings.HasPrefix(s, "-") {
+		return false
+	}
+	for _, r := range s {
+		if unicode.IsControl(r) || unicode.IsSpace(r) {
+			return false
+		}
+	}
+	if strings.Contains(s, "//") {
+		return false
+	}
+	namePart := s
+	if idx := strings.IndexByte(s, '@'); idx >= 0 {
+		if strings.IndexByte(s[idx+1:], '@') >= 0 {
+			return false
+		}
+		if !imageDigestRe.MatchString(s[idx+1:]) {
+			return false
+		}
+		namePart = s[:idx]
+	}
+	if namePart == "" || strings.HasPrefix(namePart, "/") || strings.HasSuffix(namePart, "/") {
+		return false
+	}
+	if lastColon := strings.LastIndexByte(namePart, ':'); lastColon > strings.LastIndexByte(namePart, '/') {
+		tag := namePart[lastColon+1:]
+		if !imageTagRe.MatchString(tag) {
+			return false
+		}
+		namePart = namePart[:lastColon]
+	}
+	if namePart == "" {
+		return false
+	}
+	for _, seg := range strings.Split(namePart, "/") {
+		if seg == "" || seg == ".." {
+			return false
+		}
+	}
+	return true
 }
 
 func validVMBaseImage(s string) bool {
