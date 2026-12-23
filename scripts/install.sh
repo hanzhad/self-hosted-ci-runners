@@ -39,9 +39,13 @@ rollback_sysbox_install() {
     ${SYSBOX_SUDO:+$SYSBOX_SUDO }env DEBIAN_FRONTEND=noninteractive dpkg --remove "$SYSBOX_PKG_NAME" || true
   fi
   if [ "$DAEMON_JSON_BACKED_UP" -eq 1 ] && [ -n "$DAEMON_JSON_PATH" ]; then
-    if [ "$DAEMON_JSON_EXISTED" -eq 1 ] && [ -f "$DAEMON_JSON_BACKUP" ]; then
-      ${SYSBOX_SUDO:+$SYSBOX_SUDO }cp -p "$DAEMON_JSON_BACKUP" "$DAEMON_JSON_PATH" || true
-    else
+    if [ "$DAEMON_JSON_EXISTED" -eq 1 ]; then
+      if [ -f "$DAEMON_JSON_BACKUP" ]; then
+        ${SYSBOX_SUDO:+$SYSBOX_SUDO }cp -p "$DAEMON_JSON_BACKUP" "$DAEMON_JSON_PATH" || true
+      else
+        log "warning: backup missing for existing $DAEMON_JSON_PATH; leaving file untouched"
+      fi
+    elif [ "$DAEMON_JSON_EXISTED" -eq 0 ]; then
       ${SYSBOX_SUDO:+$SYSBOX_SUDO }rm -f "$DAEMON_JSON_PATH" || true
     fi
   fi
@@ -267,12 +271,17 @@ resolve_docker_data_root() {
   printf '/var/lib/docker\n'
 }
 
-detect_fs_type() {
-  local target=$1
-  local probe="$target"
+nearest_existing_dir() {
+  local probe=$1
   while [ ! -e "$probe" ] && [ "$probe" != "/" ]; do
     probe=$(dirname "$probe")
   done
+  printf '%s\n' "$probe"
+}
+
+detect_fs_type() {
+  local probe
+  probe=$(nearest_existing_dir "$1")
 
   local fstype=""
   if command -v findmnt >/dev/null 2>&1; then
@@ -290,7 +299,7 @@ detect_fs_type() {
 }
 
 docker_fs_supports_sysbox() {
-  local data_root=$1
+  local probe=$1
   local fstype=$2
   case "$fstype" in
     ext4|btrfs|zfs)
@@ -298,7 +307,7 @@ docker_fs_supports_sysbox() {
       ;;
     xfs)
       command -v xfs_info >/dev/null 2>&1 || return 1
-      xfs_info "$data_root" 2>/dev/null | grep -Eq 'ftype=1([^0-9]|$)'
+      xfs_info "$probe" 2>/dev/null | grep -Eq 'ftype=1([^0-9]|$)'
       ;;
     *)
       return 1
@@ -308,11 +317,12 @@ docker_fs_supports_sysbox() {
 
 detect_wsl2_profile() {
   local rel="${CI_RUNNERS_KERNEL_RELEASE:-$KERNEL_REL}"
-  local data_root fstype
+  local data_root probe fstype
   data_root=$(resolve_docker_data_root)
-  fstype=$(detect_fs_type "$data_root")
+  probe=$(nearest_existing_dir "$data_root")
+  fstype=$(detect_fs_type "$probe")
 
-  if kernel_is_at_least_6_3 && docker_fs_supports_sysbox "$data_root" "$fstype"; then
+  if kernel_is_at_least_6_3 && docker_fs_supports_sysbox "$probe" "$fstype"; then
     PROFILE="sysbox"
     WSL2_PROFILE_REASON="WSL2 kernel $rel (>= 6.3) with $fstype Docker data-root ($data_root)"
   elif ! kernel_is_at_least_6_3; then
