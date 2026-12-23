@@ -855,6 +855,83 @@ func TestCLISetupAndDoctorCommands(t *testing.T) {
 	}
 }
 
+func TestCLIDoctorForceHostFlag(t *testing.T) {
+	dir := t.TempDir()
+	sockPath := filepath.Join(dir, "api.sock")
+	ctrl := &cliTestController{snapshot: newCLITestSnapshot("doctor-force-host")}
+	srv, err := control.NewServer(ctrl, control.Options{SocketPath: sockPath})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	if err := srv.Start(); err != nil {
+		t.Fatalf("srv.Start: %v", err)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(ctx)
+	})
+
+	var gotOpts setup.Options
+	deps := defaultCLIDeps()
+	deps.defaultSocketPath = sockPath
+	deps.setupCheckerWithOpts = func(_ context.Context, opts setup.Options) setup.Report {
+		gotOpts = opts
+		return setup.Report{
+			OK:                true,
+			Scope:             "host",
+			HostChecksSkipped: false,
+			Checks:            []setup.CheckResult{{Name: "host_check", Status: setup.StatusPass, Detail: "ok"}},
+		}
+	}
+
+	var stdout, stderr bytes.Buffer
+	code := runCLI([]string{"doctor", "--force-host", "--json"}, strings.NewReader(""), &stdout, &stderr, deps)
+	if code != 0 {
+		t.Fatalf("doctor --force-host --json failed: code=%d stdout=%s stderr=%s", code, stdout.String(), stderr.String())
+	}
+	if !gotOpts.ForceHostChecks {
+		t.Fatal("expected ForceHostChecks=true to be propagated to setup.Options")
+	}
+
+	// Container mode ready -> exit 0; failing control API -> exit 1.
+	deps.setupCheckerWithOpts = func(_ context.Context, _ setup.Options) setup.Report {
+		return setup.Report{
+			OK:                true,
+			Scope:             "container",
+			Container:         &setup.ContainerInfo{InContainer: true, Runtime: "docker", Signal: "/.dockerenv"},
+			HostChecksSkipped: true,
+			Checks: []setup.CheckResult{
+				{Name: "execution_context", Status: setup.StatusInfo, Detail: "container (docker)"},
+				{Name: "host_checks", Status: setup.StatusSkip, Detail: "skipped in container mode"},
+				{Name: "docker_socket", Status: setup.StatusPass, Detail: "/var/run/docker.sock is rw"},
+			},
+		}
+	}
+	stdout.Reset()
+	stderr.Reset()
+	code = runCLI([]string{"doctor", "--json"}, strings.NewReader(""), &stdout, &stderr, deps)
+	if code != 0 {
+		t.Fatalf("doctor container mode ready failed: code=%d stdout=%s stderr=%s", code, stdout.String(), stderr.String())
+	}
+	var got setup.Report
+	if err := json.Unmarshal(stdout.Bytes(), &got); err != nil {
+		t.Fatalf("decode doctor container JSON: %v", err)
+	}
+	if got.Scope != "container" || !got.HostChecksSkipped || !got.OK {
+		t.Fatalf("unexpected container-mode doctor report: %+v", got)
+	}
+
+	depsFail := deps
+	depsFail.defaultSocketPath = filepath.Join(dir, "missing.sock")
+	stdout.Reset()
+	stderr.Reset()
+	code = runCLI([]string{"doctor", "--json"}, strings.NewReader(""), &stdout, &stderr, depsFail)
+	if code != 1 {
+		t.Fatalf("expected doctor container mode exit 1 when Control API unreachable, got %d", code)
+	}
+}
+
 func TestCLISetupFirewallFlags(t *testing.T) {
 	// 1. --print-firewall prints both firewall script and systemd unit without root.
 	deps := defaultCLIDeps()
@@ -1288,10 +1365,10 @@ func TestCLIDaemonRuntimeProfileWiring(t *testing.T) {
 		wantOCI     string
 	}{
 		{
-			name:        "empty-defaults-to-dragonball",
+			name:        "empty-defaults-to-sysbox",
 			profile:     "",
-			wantProfile: config.RuntimeKataDragonball,
-			wantOCI:     config.OCIRuntimeKataDragonball,
+			wantProfile: config.RuntimeSysbox,
+			wantOCI:     config.OCIRuntimeSysbox,
 		},
 		{
 			name:        "kata-vz",

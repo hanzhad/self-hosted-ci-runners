@@ -662,11 +662,11 @@ func TestRuntimeProfileConstantsAndMethods(t *testing.T) {
 	}
 
 	def := DefaultConfig()
-	if def.RuntimeProfile != RuntimeKataDragonball {
-		t.Fatalf("DefaultConfig().RuntimeProfile = %q, want %q", def.RuntimeProfile, RuntimeKataDragonball)
+	if def.RuntimeProfile != RuntimeSysbox {
+		t.Fatalf("DefaultConfig().RuntimeProfile = %q, want %q", def.RuntimeProfile, RuntimeSysbox)
 	}
-	if got := def.EffectiveRuntimeProfile(); got != RuntimeKataDragonball {
-		t.Fatalf("DefaultConfig().EffectiveRuntimeProfile() = %q, want %q", got, RuntimeKataDragonball)
+	if got := def.EffectiveRuntimeProfile(); got != RuntimeSysbox {
+		t.Fatalf("DefaultConfig().EffectiveRuntimeProfile() = %q, want %q", got, RuntimeSysbox)
 	}
 
 	cases := []struct {
@@ -675,7 +675,7 @@ func TestRuntimeProfileConstantsAndMethods(t *testing.T) {
 		wantOCI   string
 		wantEff   RuntimeProfile
 	}{
-		{"", false, OCIRuntimeKataDragonball, RuntimeKataDragonball},
+		{"", false, OCIRuntimeSysbox, RuntimeSysbox},
 		{RuntimeKataDragonball, true, OCIRuntimeKataDragonball, RuntimeKataDragonball},
 		{RuntimeKataVZ, true, OCIRuntimeKataVZ, RuntimeKataVZ},
 		{RuntimeSysbox, true, OCIRuntimeSysbox, RuntimeSysbox},
@@ -699,13 +699,13 @@ func TestRuntimeProfileConstantsAndMethods(t *testing.T) {
 }
 
 func TestRuntimeProfileYAMLRoundTripAndValidation(t *testing.T) {
-	// Omitting runtime_profile preserves default kata-dragonball.
+	// Omitting runtime_profile preserves default sysbox.
 	omitted, err := Parse([]byte("host_tag: testbox\n"))
 	if err != nil {
 		t.Fatalf("Parse(omitted) error = %v", err)
 	}
-	if omitted.RuntimeProfile != RuntimeKataDragonball {
-		t.Fatalf("omitted RuntimeProfile = %q, want %q", omitted.RuntimeProfile, RuntimeKataDragonball)
+	if omitted.RuntimeProfile != RuntimeSysbox {
+		t.Fatalf("omitted RuntimeProfile = %q, want %q", omitted.RuntimeProfile, RuntimeSysbox)
 	}
 
 	for _, profile := range []RuntimeProfile{RuntimeKataDragonball, RuntimeKataVZ, RuntimeSysbox} {
@@ -739,8 +739,8 @@ func TestRuntimeProfileYAMLRoundTripAndValidation(t *testing.T) {
 	if err := emptyProfileCfg.Validate(); err != nil {
 		t.Fatalf("Validate() with empty RuntimeProfile error = %v", err)
 	}
-	if got := emptyProfileCfg.EffectiveRuntimeProfile(); got != RuntimeKataDragonball {
-		t.Fatalf("EffectiveRuntimeProfile() = %q, want %q", got, RuntimeKataDragonball)
+	if got := emptyProfileCfg.EffectiveRuntimeProfile(); got != RuntimeSysbox {
+		t.Fatalf("EffectiveRuntimeProfile() = %q, want %q", got, RuntimeSysbox)
 	}
 
 	// Unknown runtime_profile values are rejected by both Validate and Parse.
@@ -1011,7 +1011,7 @@ func TestVMProfilesMethodsLabelsAndValidation(t *testing.T) {
 		wantOS    string
 		wantOCI   string
 	}{
-		{"", false, false, "Linux", OCIRuntimeKataDragonball},
+		{"", false, false, "Linux", OCIRuntimeSysbox},
 		{RuntimeKataDragonball, true, false, "Linux", OCIRuntimeKataDragonball},
 		{RuntimeKataVZ, true, false, "Linux", OCIRuntimeKataVZ},
 		{RuntimeSysbox, true, false, "Linux", OCIRuntimeSysbox},
