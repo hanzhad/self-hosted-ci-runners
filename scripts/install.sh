@@ -12,10 +12,14 @@ LIMA_NAME="ci-runners"
 BIN_PATH=""
 GUEST_BIN_PATH=""
 GUEST_TMP_DIR=""
+REMOTE_GUEST_TMP=""
 SKIP_VM=0
 SKIP_COMPOSE=0
 
 cleanup() {
+  if [ -n "${REMOTE_GUEST_TMP:-}" ]; then
+    limactl shell "$LIMA_NAME" -- rm -f "$REMOTE_GUEST_TMP" >/dev/null 2>&1 || true
+  fi
   if [ -n "${GUEST_TMP_DIR:-}" ] && [ -d "$GUEST_TMP_DIR" ]; then
     rm -rf "$GUEST_TMP_DIR"
   fi
@@ -343,7 +347,6 @@ setup_darwin_vm() {
 
 stage_darwin_guest_binary() {
   local src_bin=""
-  local remote_tmp="/tmp/ci-runners.install.$$"
 
   if [ -n "$GUEST_BIN_PATH" ]; then
     src_bin="$GUEST_BIN_PATH"
@@ -378,9 +381,11 @@ stage_darwin_guest_binary() {
     return 0
   fi
 
-  limactl copy "$src_bin" "${LIMA_NAME}:${remote_tmp}"
-  limactl shell "$LIMA_NAME" -- sudo install -m 0755 "$remote_tmp" /usr/local/bin/ci-runners
-  limactl shell "$LIMA_NAME" -- rm -f "$remote_tmp" >/dev/null 2>&1 || true
+  REMOTE_GUEST_TMP="/tmp/ci-runners.install.$$"
+  limactl copy "$src_bin" "${LIMA_NAME}:${REMOTE_GUEST_TMP}"
+  limactl shell "$LIMA_NAME" -- sudo install -m 0755 "$REMOTE_GUEST_TMP" /usr/local/bin/ci-runners
+  limactl shell "$LIMA_NAME" -- rm -f "$REMOTE_GUEST_TMP" >/dev/null 2>&1 || true
+  REMOTE_GUEST_TMP=""
   log "staged /usr/local/bin/ci-runners inside Lima VM '$LIMA_NAME'"
 }
 
