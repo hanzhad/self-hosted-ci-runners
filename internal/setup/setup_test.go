@@ -959,6 +959,7 @@ func TestRunDirectEgressFirewallChecks(t *testing.T) {
 		r := Run(context.Background(), Options{
 			VerifyRuntimeTmpfs: func(string, uint32, uint32) error { return nil },
 			GOOS:               "linux",
+			RuntimeProfile:     config.RuntimeKataDragonball,
 			Config:             &allowlistCfg,
 			FS:                 newReadyFakeFS(),
 			RunCmd:             readyRunner,
@@ -1152,10 +1153,11 @@ func TestRunVMProfilesTartQEMUHyperV(t *testing.T) {
 		}
 
 		r := Run(context.Background(), Options{
-			GOOS:   "darwin",
-			GOARCH: "arm64",
-			Config: &cfg,
-			RunCmd: readyTart,
+			GOOS:        "darwin",
+			GOARCH:      "arm64",
+			Config:      &cfg,
+			RunCmd:      readyTart,
+			IsContainer: func() ContainerInfo { return ContainerInfo{} },
 		})
 		if !r.OK {
 			t.Fatalf("expected OK=true for ready tart, got %+v", r)
@@ -1169,20 +1171,20 @@ func TestRunVMProfilesTartQEMUHyperV(t *testing.T) {
 		// Binary override honored.
 		cfgBin := cfg
 		cfgBin.VM.Binary = "/opt/tart"
-		if rBin := Run(context.Background(), Options{GOOS: "darwin", GOARCH: "arm64", Config: &cfgBin, RunCmd: readyTart}); !rBin.OK {
+		if rBin := Run(context.Background(), Options{GOOS: "darwin", GOARCH: "arm64", Config: &cfgBin, RunCmd: readyTart, IsContainer: func() ContainerInfo { return ContainerInfo{} }}); !rBin.OK {
 			t.Fatalf("expected OK=true with vm.binary override, got %+v", rBin)
 		}
 
 		// Wrong OS fails host_os.
-		if rLinux := Run(context.Background(), Options{GOOS: "linux", GOARCH: "arm64", Config: &cfg, RunCmd: readyTart}); rLinux.OK || findCheck(t, rLinux, "host_os").Status != StatusFail {
+		if rLinux := Run(context.Background(), Options{GOOS: "linux", GOARCH: "arm64", Config: &cfg, RunCmd: readyTart, IsContainer: func() ContainerInfo { return ContainerInfo{} }}); rLinux.OK || findCheck(t, rLinux, "host_os").Status != StatusFail {
 			t.Fatalf("expected host_os fail on linux for tart, got %+v", rLinux)
 		}
 		// Wrong arch fails host_arch.
-		if rAMD := Run(context.Background(), Options{GOOS: "darwin", GOARCH: "amd64", Config: &cfg, RunCmd: readyTart}); rAMD.OK || findCheck(t, rAMD, "host_arch").Status != StatusFail {
+		if rAMD := Run(context.Background(), Options{GOOS: "darwin", GOARCH: "amd64", Config: &cfg, RunCmd: readyTart, IsContainer: func() ContainerInfo { return ContainerInfo{} }}); rAMD.OK || findCheck(t, rAMD, "host_arch").Status != StatusFail {
 			t.Fatalf("expected host_arch fail on amd64 for tart, got %+v", rAMD)
 		}
 		// kern.hv_support != 1 fails.
-		if rHV := Run(context.Background(), Options{GOOS: "darwin", GOARCH: "arm64", Config: &cfg, RunCmd: func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		if rHV := Run(context.Background(), Options{GOOS: "darwin", GOARCH: "arm64", Config: &cfg, IsContainer: func() ContainerInfo { return ContainerInfo{} }, RunCmd: func(ctx context.Context, name string, args ...string) ([]byte, error) {
 			if name == "sysctl" {
 				return []byte("0\n"), nil
 			}
@@ -1191,7 +1193,7 @@ func TestRunVMProfilesTartQEMUHyperV(t *testing.T) {
 			t.Fatalf("expected kern_hv_support fail, got %+v", rHV)
 		}
 		// Missing tart binary fails.
-		if rCLI := Run(context.Background(), Options{GOOS: "darwin", GOARCH: "arm64", Config: &cfg, RunCmd: func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		if rCLI := Run(context.Background(), Options{GOOS: "darwin", GOARCH: "arm64", Config: &cfg, IsContainer: func() ContainerInfo { return ContainerInfo{} }, RunCmd: func(ctx context.Context, name string, args ...string) ([]byte, error) {
 			if name == "tart" {
 				return nil, errors.New("not found")
 			}
@@ -1200,7 +1202,7 @@ func TestRunVMProfilesTartQEMUHyperV(t *testing.T) {
 			t.Fatalf("expected tart_cli fail, got %+v", rCLI)
 		}
 		// Empty vm.base_image fails closed (both Config: nil and BaseImage: "").
-		if rNilCfg := Run(context.Background(), Options{GOOS: "darwin", GOARCH: "arm64", RuntimeProfile: config.RuntimeTart, RunCmd: readyTart}); rNilCfg.OK || findCheck(t, rNilCfg, "vm_base_image").Status != StatusFail {
+		if rNilCfg := Run(context.Background(), Options{GOOS: "darwin", GOARCH: "arm64", RuntimeProfile: config.RuntimeTart, RunCmd: readyTart, IsContainer: func() ContainerInfo { return ContainerInfo{} }}); rNilCfg.OK || findCheck(t, rNilCfg, "vm_base_image").Status != StatusFail {
 			t.Fatalf("expected vm_base_image fail when Config is nil, got %+v", rNilCfg)
 		}
 	})
@@ -1276,10 +1278,11 @@ func TestRunVMProfilesTartQEMUHyperV(t *testing.T) {
 		}
 
 		r := Run(context.Background(), Options{
-			GOOS:   "windows",
-			GOARCH: "amd64",
-			Config: &cfg,
-			RunCmd: readyHV,
+			GOOS:        "windows",
+			GOARCH:      "amd64",
+			Config:      &cfg,
+			RunCmd:      readyHV,
+			IsContainer: func() ContainerInfo { return ContainerInfo{} },
 		})
 		if !r.OK {
 			t.Fatalf("expected OK=true for ready hyperv, got %+v", r)
@@ -1290,17 +1293,17 @@ func TestRunVMProfilesTartQEMUHyperV(t *testing.T) {
 			}
 		}
 
-		if rLinux := Run(context.Background(), Options{GOOS: "linux", Config: &cfg, RunCmd: readyHV}); rLinux.OK || findCheck(t, rLinux, "host_os").Status != StatusFail {
+		if rLinux := Run(context.Background(), Options{GOOS: "linux", Config: &cfg, RunCmd: readyHV, IsContainer: func() ContainerInfo { return ContainerInfo{} }}); rLinux.OK || findCheck(t, rLinux, "host_os").Status != StatusFail {
 			t.Fatalf("expected host_os fail on linux for hyperv, got %+v", rLinux)
 		}
-		if rPS := Run(context.Background(), Options{GOOS: "windows", Config: &cfg, RunCmd: func(context.Context, string, ...string) ([]byte, error) {
+		if rPS := Run(context.Background(), Options{GOOS: "windows", Config: &cfg, IsContainer: func() ContainerInfo { return ContainerInfo{} }, RunCmd: func(context.Context, string, ...string) ([]byte, error) {
 			return []byte("Hyper-V role not installed"), errors.New("exit status 1")
 		}}); rPS.OK || findCheck(t, rPS, "hyperv_host").Status != StatusFail {
 			t.Fatalf("expected hyperv_host fail, got %+v", rPS)
 		}
 		emptyImg := cfg
 		emptyImg.VM.BaseImage = ""
-		if rBase := Run(context.Background(), Options{GOOS: "windows", Config: &emptyImg, RunCmd: readyHV}); rBase.OK || findCheck(t, rBase, "vm_base_image").Status != StatusFail {
+		if rBase := Run(context.Background(), Options{GOOS: "windows", Config: &emptyImg, RunCmd: readyHV, IsContainer: func() ContainerInfo { return ContainerInfo{} }}); rBase.OK || findCheck(t, rBase, "vm_base_image").Status != StatusFail {
 			t.Fatalf("expected vm_base_image fail, got %+v", rBase)
 		}
 	})

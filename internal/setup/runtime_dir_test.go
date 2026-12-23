@@ -176,9 +176,10 @@ func TestSetupRunIncludesRuntimeTmpfsCheck(t *testing.T) {
 
 	t.Run("fails_when_not_tmpfs", func(t *testing.T) {
 		report := Run(context.Background(), Options{
-			GOOS:       "linux",
-			IsWSL:      func() bool { return false },
-			RuntimeDir: DefaultRuntimeDir,
+			GOOS:        "linux",
+			IsWSL:       func() bool { return false },
+			IsContainer: func() ContainerInfo { return ContainerInfo{} },
+			RuntimeDir:  DefaultRuntimeDir,
 			VerifyRuntimeTmpfs: func(_ string, uid, gid uint32) error {
 				if uid != 65532 || gid != 65532 {
 					return auth.ErrBadOwnership
@@ -203,9 +204,10 @@ func TestSetupRunIncludesRuntimeTmpfsCheck(t *testing.T) {
 
 	t.Run("passes_when_verified", func(t *testing.T) {
 		report := Run(context.Background(), Options{
-			GOOS:       "linux",
-			IsWSL:      func() bool { return false },
-			RuntimeDir: DefaultRuntimeDir,
+			GOOS:        "linux",
+			IsWSL:       func() bool { return false },
+			IsContainer: func() ContainerInfo { return ContainerInfo{} },
+			RuntimeDir:  DefaultRuntimeDir,
 			VerifyRuntimeTmpfs: func(path string, uid, gid uint32) error {
 				if path != DefaultRuntimeDir || uid != 65532 || gid != 65532 {
 					return errors.New("unexpected args")
