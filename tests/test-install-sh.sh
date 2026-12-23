@@ -1315,5 +1315,70 @@ check "--sysbox-deb non-systemd exits non-zero" rc_nonzero
 check "--sysbox-deb non-systemd fails before dpkg --unpack" not_called '^dpkg --unpack'
 check "--sysbox-deb non-systemd prints /etc/wsl.conf guidance" out_has '/etc/wsl\.conf'
 
+# ==============================================================================
+# 15. stage_darwin_guest_binary cleans up remote temp file on exit/failure
+# ==============================================================================
+mock_limactl_fail_copy() {
+  cat > "$MOCKBIN/limactl" <<'EOF'
+#!/usr/bin/env bash
+printf 'limactl %s\n' "$*" >> "$CALLS"
+case "${1:-}" in
+  --version) printf 'limactl version 1.0.0\n' ;;
+  list)      exit 0 ;;
+  copy)      exit 1 ;;
+esac
+exit 0
+EOF
+  chmod +x "$MOCKBIN/limactl"
+}
+
+mock_limactl_fail_install() {
+  cat > "$MOCKBIN/limactl" <<'EOF'
+#!/usr/bin/env bash
+printf 'limactl %s\n' "$*" >> "$CALLS"
+case "${1:-}" in
+  --version) printf 'limactl version 1.0.0\n' ;;
+  list)      exit 0 ;;
+  shell)
+    case "$*" in
+      *"sudo install"*) exit 1 ;;
+    esac
+    ;;
+esac
+exit 0
+EOF
+  chmod +x "$MOCKBIN/limactl"
+}
+
+remote_tmp_from_copy() {
+  sed -nE 's/^limactl copy [^ ]+ [^:]+:([^ ]+)$/\1/p' "$CALLS" | head -n 1
+}
+
+# 13a. When limactl copy fails, exit cleanup removes the remote temp file
+fresh
+mock_uname Darwin 24.0.0 arm64
+mock_sysctl "Apple M3 Pro" 1
+mock_limactl_fail_copy
+GUEST_BIN="$T/prebuilt-ci-runners-linux-arm64"
+cp "$PREBUILT" "$GUEST_BIN"
+run_installer --bin-path "$PREBUILT" --guest-bin-path "$GUEST_BIN" --lima-name cleanup-vm
+REMOTE_TMP=$(remote_tmp_from_copy)
+check "limactl copy failure exits non-zero" rc_nonzero
+check "limactl copy failure captured remote temp path" [ -n "$REMOTE_TMP" ]
+check "limactl copy failure cleans up remote temp file on exit" grep -Fxq -- "limactl shell cleanup-vm -- rm -f $REMOTE_TMP" "$CALLS"
+
+# 13b. When limactl shell ... sudo install fails, exit cleanup removes the remote temp file
+fresh
+mock_uname Darwin 24.0.0 arm64
+mock_sysctl "Apple M3 Pro" 1
+mock_limactl_fail_install
+GUEST_BIN="$T/prebuilt-ci-runners-linux-arm64"
+cp "$PREBUILT" "$GUEST_BIN"
+run_installer --bin-path "$PREBUILT" --guest-bin-path "$GUEST_BIN" --lima-name cleanup-vm
+REMOTE_TMP=$(remote_tmp_from_copy)
+check "limactl sudo install failure exits non-zero" rc_nonzero
+check "limactl sudo install failure captured remote temp path" [ -n "$REMOTE_TMP" ]
+check "limactl sudo install failure cleans up remote temp file on exit" grep -Fxq -- "limactl shell cleanup-vm -- rm -f $REMOTE_TMP" "$CALLS"
+
 printf '\npassed: %d, failed: %d\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

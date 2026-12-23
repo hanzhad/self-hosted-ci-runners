@@ -117,10 +117,10 @@ func findCheck(t *testing.T, r Report, name string) CheckResult {
 func TestRunAllReadyWSL(t *testing.T) {
 	r := Run(context.Background(), Options{
 		VerifyRuntimeTmpfs: func(string, uint32, uint32) error { return nil },
-		GOOS:   "linux",
-		FS:     newReadyFakeFS(),
-		RunCmd: readyRunner,
-		IsWSL:  func() bool { return true },
+		GOOS:               "linux",
+		FS:                 newReadyFakeFS(),
+		RunCmd:             readyRunner,
+		IsWSL:              func() bool { return true },
 	})
 	if !r.OK {
 		t.Fatalf("expected OK=true, got report: %+v", r)
@@ -141,10 +141,11 @@ func TestRunAllReadyWSL(t *testing.T) {
 func TestRunNonWSLSkipsKeepaliveTask(t *testing.T) {
 	r := Run(context.Background(), Options{
 		VerifyRuntimeTmpfs: func(string, uint32, uint32) error { return nil },
-		GOOS:   "linux",
-		FS:     newReadyFakeFS(),
-		RunCmd: readyRunner,
-		IsWSL:  func() bool { return false },
+		GOOS:               "linux",
+		RuntimeProfile:     config.RuntimeKataDragonball,
+		FS:                 newReadyFakeFS(),
+		RunCmd:             readyRunner,
+		IsWSL:              func() bool { return false },
 	})
 	if !r.OK {
 		t.Fatalf("expected OK=true on non-WSL host, got %+v", r)
@@ -165,7 +166,7 @@ func TestRunKVMFailures(t *testing.T) {
 	t.Run("missing", func(t *testing.T) {
 		fsys := newReadyFakeFS()
 		delete(fsys.stats, DefaultKVMPath)
-		r := Run(context.Background(), Options{GOOS: "linux", FS: fsys, RunCmd: readyRunner, IsWSL: func() bool { return false }})
+		r := Run(context.Background(), Options{GOOS: "linux", RuntimeProfile: config.RuntimeKataDragonball, FS: fsys, RunCmd: readyRunner, IsWSL: func() bool { return false }})
 		if r.OK {
 			t.Fatal("expected OK=false when /dev/kvm is missing")
 		}
@@ -178,7 +179,7 @@ func TestRunKVMFailures(t *testing.T) {
 	t.Run("permission_denied", func(t *testing.T) {
 		fsys := newReadyFakeFS()
 		fsys.openErr[DefaultKVMPath] = os.ErrPermission
-		r := Run(context.Background(), Options{GOOS: "linux", FS: fsys, RunCmd: readyRunner, IsWSL: func() bool { return false }})
+		r := Run(context.Background(), Options{GOOS: "linux", RuntimeProfile: config.RuntimeKataDragonball, FS: fsys, RunCmd: readyRunner, IsWSL: func() bool { return false }})
 		if r.OK {
 			t.Fatal("expected OK=false when /dev/kvm is not rw")
 		}
@@ -212,7 +213,7 @@ func TestRunWSLConfChecks(t *testing.T) {
 func TestRunDockerDaemonJSONChecks(t *testing.T) {
 	fsys := newReadyFakeFS()
 	fsys.files[DefaultDockerDaemonJSONPath] = `{"runtimes":{"runc":{"path":"/usr/bin/runc"}}}`
-	r := Run(context.Background(), Options{GOOS: "linux", FS: fsys, RunCmd: readyRunner, IsWSL: func() bool { return false }})
+	r := Run(context.Background(), Options{GOOS: "linux", RuntimeProfile: config.RuntimeKataDragonball, FS: fsys, RunCmd: readyRunner, IsWSL: func() bool { return false }})
 	if r.OK {
 		t.Fatal("expected OK=false when kata runtime is absent")
 	}
@@ -223,7 +224,7 @@ func TestRunDockerDaemonJSONChecks(t *testing.T) {
 
 	// Runtime keyed directly on shim name should also pass.
 	fsys.files[DefaultDockerDaemonJSONPath] = `{"runtimes":{"io.containerd.kata-rs.v2":{}}}`
-	r = Run(context.Background(), Options{GOOS: "linux", FS: fsys, RunCmd: readyRunner, IsWSL: func() bool { return false }})
+	r = Run(context.Background(), Options{GOOS: "linux", RuntimeProfile: config.RuntimeKataDragonball, FS: fsys, RunCmd: readyRunner, IsWSL: func() bool { return false }})
 	c = findCheck(t, r, "docker_kata_runtime")
 	if c.Status != StatusPass {
 		t.Fatalf("expected pass when shim name is key, got %+v", c)
@@ -241,7 +242,7 @@ default_maxvcpus = 0
 default_maxmemory = 4096
 default_maxvcpus = 0
 `
-	r := Run(context.Background(), Options{GOOS: "linux", FS: fsys, RunCmd: readyRunner, IsWSL: func() bool { return false }})
+	r := Run(context.Background(), Options{GOOS: "linux", RuntimeProfile: config.RuntimeKataDragonball, FS: fsys, RunCmd: readyRunner, IsWSL: func() bool { return false }})
 	if r.OK {
 		t.Fatal("expected OK=false when default_maxmemory != 0")
 	}
@@ -534,11 +535,11 @@ func TestRunLinuxKataVZProfile(t *testing.T) {
 
 	r := Run(context.Background(), Options{
 		VerifyRuntimeTmpfs: func(string, uint32, uint32) error { return nil },
-		GOOS:           "linux",
-		RuntimeProfile: config.RuntimeKataVZ,
-		FS:             fsys,
-		RunCmd:         readyRunner,
-		IsWSL:          func() bool { return false },
+		GOOS:               "linux",
+		RuntimeProfile:     config.RuntimeKataVZ,
+		FS:                 fsys,
+		RunCmd:             readyRunner,
+		IsWSL:              func() bool { return false },
 	})
 	if !r.OK {
 		t.Fatalf("expected OK=true for ready linux kata-vz, got %+v", r)
@@ -580,11 +581,11 @@ func TestRunLinuxSysboxAllReadyNonWSL(t *testing.T) {
 	t.Setenv("PIN_VAULT_WRAP", "")
 	r := Run(context.Background(), Options{
 		VerifyRuntimeTmpfs: func(string, uint32, uint32) error { return nil },
-		GOOS:           "linux",
-		RuntimeProfile: config.RuntimeSysbox,
-		FS:             newReadySysboxFS(),
-		RunCmd:         readySysboxRunner,
-		IsWSL:          func() bool { return false },
+		GOOS:               "linux",
+		RuntimeProfile:     config.RuntimeSysbox,
+		FS:                 newReadySysboxFS(),
+		RunCmd:             readySysboxRunner,
+		IsWSL:              func() bool { return false },
 	})
 	if !r.OK {
 		t.Fatalf("expected OK=true for ready linux sysbox, got %+v", r)
@@ -833,12 +834,12 @@ func TestRunLinuxSysboxPinVaultWrapChecks(t *testing.T) {
 
 			r := Run(context.Background(), Options{
 				VerifyRuntimeTmpfs: func(string, uint32, uint32) error { return nil },
-				GOOS:           "linux",
-				RuntimeProfile: config.RuntimeSysbox,
-				PinVaultWrap:   tc.pinWrap,
-				FS:             fsys,
-				RunCmd:         readySysboxRunner,
-				IsWSL:          func() bool { return false },
+				GOOS:               "linux",
+				RuntimeProfile:     config.RuntimeSysbox,
+				PinVaultWrap:       tc.pinWrap,
+				FS:                 fsys,
+				RunCmd:             readySysboxRunner,
+				IsWSL:              func() bool { return false },
 			})
 			c := findCheck(t, r, "pin_vault_wrap")
 			if c.Status != tc.wantStatus {
@@ -958,11 +959,12 @@ func TestRunDirectEgressFirewallChecks(t *testing.T) {
 	t.Run("allowlist_only_does_not_require_cidirect0", func(t *testing.T) {
 		r := Run(context.Background(), Options{
 			VerifyRuntimeTmpfs: func(string, uint32, uint32) error { return nil },
-			GOOS:   "linux",
-			Config: &allowlistCfg,
-			FS:     newReadyFakeFS(),
-			RunCmd: readyRunner,
-			IsWSL:  func() bool { return false },
+			GOOS:               "linux",
+			RuntimeProfile:     config.RuntimeKataDragonball,
+			Config:             &allowlistCfg,
+			FS:                 newReadyFakeFS(),
+			RunCmd:             readyRunner,
+			IsWSL:              func() bool { return false },
 		})
 		if !r.OK {
 			t.Fatalf("expected OK=true for allowlist-only config, got %+v", r)
@@ -1101,12 +1103,12 @@ func TestRunDirectEgressFirewallChecks(t *testing.T) {
 			t.Run("all_direct_firewall_rules_present", func(t *testing.T) {
 				r := Run(context.Background(), Options{
 					VerifyRuntimeTmpfs: func(string, uint32, uint32) error { return nil },
-					GOOS:           "linux",
-					RuntimeProfile: p.profile,
-					Config:         &cfgCopy,
-					FS:             p.newFS(),
-					RunCmd:         directFirewallRunner(p.baseRun, true, true, true, false, true),
-					IsWSL:          func() bool { return false },
+					GOOS:               "linux",
+					RuntimeProfile:     p.profile,
+					Config:             &cfgCopy,
+					FS:                 p.newFS(),
+					RunCmd:             directFirewallRunner(p.baseRun, true, true, true, false, true),
+					IsWSL:              func() bool { return false },
 				})
 				if !r.OK {
 					t.Fatalf("expected OK=true when ci-runners-firewall.service is active, IPv4/IPv6 cidirect0 rules exist, and cidirect0 network exists, got %+v", r)
@@ -1152,10 +1154,11 @@ func TestRunVMProfilesTartQEMUHyperV(t *testing.T) {
 		}
 
 		r := Run(context.Background(), Options{
-			GOOS:   "darwin",
-			GOARCH: "arm64",
-			Config: &cfg,
-			RunCmd: readyTart,
+			GOOS:        "darwin",
+			GOARCH:      "arm64",
+			Config:      &cfg,
+			RunCmd:      readyTart,
+			IsContainer: func() ContainerInfo { return ContainerInfo{} },
 		})
 		if !r.OK {
 			t.Fatalf("expected OK=true for ready tart, got %+v", r)
@@ -1169,20 +1172,20 @@ func TestRunVMProfilesTartQEMUHyperV(t *testing.T) {
 		// Binary override honored.
 		cfgBin := cfg
 		cfgBin.VM.Binary = "/opt/tart"
-		if rBin := Run(context.Background(), Options{GOOS: "darwin", GOARCH: "arm64", Config: &cfgBin, RunCmd: readyTart}); !rBin.OK {
+		if rBin := Run(context.Background(), Options{GOOS: "darwin", GOARCH: "arm64", Config: &cfgBin, RunCmd: readyTart, IsContainer: func() ContainerInfo { return ContainerInfo{} }}); !rBin.OK {
 			t.Fatalf("expected OK=true with vm.binary override, got %+v", rBin)
 		}
 
 		// Wrong OS fails host_os.
-		if rLinux := Run(context.Background(), Options{GOOS: "linux", GOARCH: "arm64", Config: &cfg, RunCmd: readyTart}); rLinux.OK || findCheck(t, rLinux, "host_os").Status != StatusFail {
+		if rLinux := Run(context.Background(), Options{GOOS: "linux", GOARCH: "arm64", Config: &cfg, RunCmd: readyTart, IsContainer: func() ContainerInfo { return ContainerInfo{} }}); rLinux.OK || findCheck(t, rLinux, "host_os").Status != StatusFail {
 			t.Fatalf("expected host_os fail on linux for tart, got %+v", rLinux)
 		}
 		// Wrong arch fails host_arch.
-		if rAMD := Run(context.Background(), Options{GOOS: "darwin", GOARCH: "amd64", Config: &cfg, RunCmd: readyTart}); rAMD.OK || findCheck(t, rAMD, "host_arch").Status != StatusFail {
+		if rAMD := Run(context.Background(), Options{GOOS: "darwin", GOARCH: "amd64", Config: &cfg, RunCmd: readyTart, IsContainer: func() ContainerInfo { return ContainerInfo{} }}); rAMD.OK || findCheck(t, rAMD, "host_arch").Status != StatusFail {
 			t.Fatalf("expected host_arch fail on amd64 for tart, got %+v", rAMD)
 		}
 		// kern.hv_support != 1 fails.
-		if rHV := Run(context.Background(), Options{GOOS: "darwin", GOARCH: "arm64", Config: &cfg, RunCmd: func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		if rHV := Run(context.Background(), Options{GOOS: "darwin", GOARCH: "arm64", Config: &cfg, IsContainer: func() ContainerInfo { return ContainerInfo{} }, RunCmd: func(ctx context.Context, name string, args ...string) ([]byte, error) {
 			if name == "sysctl" {
 				return []byte("0\n"), nil
 			}
@@ -1191,7 +1194,7 @@ func TestRunVMProfilesTartQEMUHyperV(t *testing.T) {
 			t.Fatalf("expected kern_hv_support fail, got %+v", rHV)
 		}
 		// Missing tart binary fails.
-		if rCLI := Run(context.Background(), Options{GOOS: "darwin", GOARCH: "arm64", Config: &cfg, RunCmd: func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		if rCLI := Run(context.Background(), Options{GOOS: "darwin", GOARCH: "arm64", Config: &cfg, IsContainer: func() ContainerInfo { return ContainerInfo{} }, RunCmd: func(ctx context.Context, name string, args ...string) ([]byte, error) {
 			if name == "tart" {
 				return nil, errors.New("not found")
 			}
@@ -1200,7 +1203,7 @@ func TestRunVMProfilesTartQEMUHyperV(t *testing.T) {
 			t.Fatalf("expected tart_cli fail, got %+v", rCLI)
 		}
 		// Empty vm.base_image fails closed (both Config: nil and BaseImage: "").
-		if rNilCfg := Run(context.Background(), Options{GOOS: "darwin", GOARCH: "arm64", RuntimeProfile: config.RuntimeTart, RunCmd: readyTart}); rNilCfg.OK || findCheck(t, rNilCfg, "vm_base_image").Status != StatusFail {
+		if rNilCfg := Run(context.Background(), Options{GOOS: "darwin", GOARCH: "arm64", RuntimeProfile: config.RuntimeTart, RunCmd: readyTart, IsContainer: func() ContainerInfo { return ContainerInfo{} }}); rNilCfg.OK || findCheck(t, rNilCfg, "vm_base_image").Status != StatusFail {
 			t.Fatalf("expected vm_base_image fail when Config is nil, got %+v", rNilCfg)
 		}
 	})
@@ -1276,10 +1279,11 @@ func TestRunVMProfilesTartQEMUHyperV(t *testing.T) {
 		}
 
 		r := Run(context.Background(), Options{
-			GOOS:   "windows",
-			GOARCH: "amd64",
-			Config: &cfg,
-			RunCmd: readyHV,
+			GOOS:        "windows",
+			GOARCH:      "amd64",
+			Config:      &cfg,
+			RunCmd:      readyHV,
+			IsContainer: func() ContainerInfo { return ContainerInfo{} },
 		})
 		if !r.OK {
 			t.Fatalf("expected OK=true for ready hyperv, got %+v", r)
@@ -1290,18 +1294,186 @@ func TestRunVMProfilesTartQEMUHyperV(t *testing.T) {
 			}
 		}
 
-		if rLinux := Run(context.Background(), Options{GOOS: "linux", Config: &cfg, RunCmd: readyHV}); rLinux.OK || findCheck(t, rLinux, "host_os").Status != StatusFail {
+		if rLinux := Run(context.Background(), Options{GOOS: "linux", Config: &cfg, RunCmd: readyHV, IsContainer: func() ContainerInfo { return ContainerInfo{} }}); rLinux.OK || findCheck(t, rLinux, "host_os").Status != StatusFail {
 			t.Fatalf("expected host_os fail on linux for hyperv, got %+v", rLinux)
 		}
-		if rPS := Run(context.Background(), Options{GOOS: "windows", Config: &cfg, RunCmd: func(context.Context, string, ...string) ([]byte, error) {
+		if rPS := Run(context.Background(), Options{GOOS: "windows", Config: &cfg, IsContainer: func() ContainerInfo { return ContainerInfo{} }, RunCmd: func(context.Context, string, ...string) ([]byte, error) {
 			return []byte("Hyper-V role not installed"), errors.New("exit status 1")
 		}}); rPS.OK || findCheck(t, rPS, "hyperv_host").Status != StatusFail {
 			t.Fatalf("expected hyperv_host fail, got %+v", rPS)
 		}
 		emptyImg := cfg
 		emptyImg.VM.BaseImage = ""
-		if rBase := Run(context.Background(), Options{GOOS: "windows", Config: &emptyImg, RunCmd: readyHV}); rBase.OK || findCheck(t, rBase, "vm_base_image").Status != StatusFail {
+		if rBase := Run(context.Background(), Options{GOOS: "windows", Config: &emptyImg, RunCmd: readyHV, IsContainer: func() ContainerInfo { return ContainerInfo{} }}); rBase.OK || findCheck(t, rBase, "vm_base_image").Status != StatusFail {
 			t.Fatalf("expected vm_base_image fail, got %+v", rBase)
 		}
 	})
+}
+
+func TestRunContainerModeSkipsHostChecksAndPreservesDockerSocket(t *testing.T) {
+	t.Run("docker_socket_ready_skips_wsl_and_schtasks", func(t *testing.T) {
+		fsys := &fakeFS{
+			files: map[string]string{
+				"/proc/version": "Linux version 6.6.87.2-microsoft-standard-WSL2\n",
+			},
+			stats: map[string]os.FileInfo{
+				"/var/run/docker.sock": fakeFileInfo{name: "docker.sock"},
+			},
+			openErr: map[string]error{},
+		}
+		schtasksCalled := false
+		r := Run(context.Background(), Options{
+			GOOS: "linux",
+			FS:   fsys,
+			IsWSL: func() bool {
+				return true
+			},
+			IsContainer: func() ContainerInfo {
+				return ContainerInfo{InContainer: true, Runtime: "docker", Signal: "/.dockerenv"}
+			},
+			RunCmd: func(_ context.Context, name string, args ...string) ([]byte, error) {
+				if name == "schtasks.exe" {
+					schtasksCalled = true
+				}
+				return nil, errors.New("unexpected command: " + name)
+			},
+		})
+		if !r.OK {
+			t.Fatalf("expected OK=true in container mode with rw docker socket, got %+v", r)
+		}
+		if r.Scope != "container" || !r.HostChecksSkipped {
+			t.Fatalf("expected Scope=container HostChecksSkipped=true, got Scope=%q HostChecksSkipped=%v", r.Scope, r.HostChecksSkipped)
+		}
+		if r.Container == nil || !r.Container.InContainer {
+			t.Fatalf("expected Container.InContainer=true, got %+v", r.Container)
+		}
+		if schtasksCalled {
+			t.Fatal("expected schtasks.exe not to be called in container mode")
+		}
+		if c := findCheck(t, r, "execution_context"); c.Status != StatusInfo {
+			t.Fatalf("expected execution_context info, got %+v", c)
+		}
+		if c := findCheck(t, r, "host_checks"); c.Status != StatusSkip {
+			t.Fatalf("expected host_checks skip, got %+v", c)
+		}
+		if c := findCheck(t, r, "docker_socket"); c.Status != StatusPass {
+			t.Fatalf("expected docker_socket pass, got %+v", c)
+		}
+		var buf bytes.Buffer
+		FormatReport(&buf, r)
+		wantFooter := "overall: READY (container mode; host checks skipped — run on host for full check)"
+		if !strings.Contains(buf.String(), wantFooter) {
+			t.Fatalf("expected footer %q, got:\n%s", wantFooter, buf.String())
+		}
+	})
+
+	t.Run("docker_socket_permission_denied_fails_with_docker_gid", func(t *testing.T) {
+		fsys := &fakeFS{
+			files: map[string]string{},
+			stats: map[string]os.FileInfo{
+				"/var/run/docker.sock": fakeFileInfo{name: "docker.sock"},
+			},
+			openErr: map[string]error{
+				"/var/run/docker.sock": os.ErrPermission,
+			},
+		}
+		r := Run(context.Background(), Options{
+			GOOS: "linux",
+			FS:   fsys,
+			IsContainer: func() ContainerInfo {
+				return ContainerInfo{InContainer: true, Runtime: "docker", Signal: "/.dockerenv"}
+			},
+		})
+		if r.OK {
+			t.Fatalf("expected OK=false when docker socket is not rw, got %+v", r)
+		}
+		c := findCheck(t, r, "docker_socket")
+		if c.Status != StatusFail || !strings.Contains(c.Remediation, "DOCKER_GID") {
+			t.Fatalf("expected docker_socket fail citing DOCKER_GID, got %+v", c)
+		}
+	})
+}
+
+func TestRunContainerModeForceHostChecks(t *testing.T) {
+	fsys := newReadySysboxFS()
+	r := Run(context.Background(), Options{
+		VerifyRuntimeTmpfs: func(string, uint32, uint32) error { return nil },
+		GOOS:               "linux",
+		RuntimeProfile:     config.RuntimeSysbox,
+		FS:                 fsys,
+		RunCmd:             readySysboxRunner,
+		IsWSL:              func() bool { return false },
+		IsContainer: func() ContainerInfo {
+			return ContainerInfo{InContainer: true, Runtime: "docker", Signal: "/.dockerenv"}
+		},
+		ForceHostChecks: true,
+	})
+	if r.Scope != "host" || r.HostChecksSkipped {
+		t.Fatalf("expected ForceHostChecks to use Scope=host HostChecksSkipped=false, got Scope=%q HostChecksSkipped=%v", r.Scope, r.HostChecksSkipped)
+	}
+	if !r.OK {
+		t.Fatalf("expected OK=true when force host checks pass, got %+v", r)
+	}
+}
+
+func TestRunContainerPrecedenceAndLookupEnv(t *testing.T) {
+	t.Run("invalid_profile_fails_before_container_mode", func(t *testing.T) {
+		r := Run(context.Background(), Options{
+			GOOS:           "linux",
+			RuntimeProfile: config.RuntimeProfile("podman"),
+			IsContainer: func() ContainerInfo {
+				return ContainerInfo{InContainer: true, Runtime: "docker", Signal: "/.dockerenv"}
+			},
+		})
+		if r.OK {
+			t.Fatal("expected OK=false for invalid profile even in container mode")
+		}
+		if c := findCheck(t, r, "runtime_profile"); c.Status != StatusFail {
+			t.Fatalf("expected runtime_profile fail, got %+v", c)
+		}
+	})
+
+	t.Run("container_check_before_vm_and_non_linux", func(t *testing.T) {
+		fsys := &fakeFS{
+			files: map[string]string{},
+			stats: map[string]os.FileInfo{
+				"/var/run/docker.sock": fakeFileInfo{name: "docker.sock"},
+			},
+			openErr: map[string]error{},
+		}
+		r := Run(context.Background(), Options{
+			GOOS:           "windows",
+			RuntimeProfile: config.RuntimeTart,
+			FS:             fsys,
+			LookupEnv: mapLookupEnv(map[string]string{
+				"CI_RUNNERS_IN_CONTAINER": "true",
+			}),
+		})
+		if r.Scope != "container" || !r.HostChecksSkipped {
+			t.Fatalf("expected container mode before VM and GOOS check, got %+v", r)
+		}
+		if !r.OK {
+			t.Fatalf("expected OK=true with rw docker socket, got %+v", r)
+		}
+	})
+}
+
+func TestReportWithChecksPreservesMetadata(t *testing.T) {
+	base := Report{
+		OK:                true,
+		Scope:             "container",
+		Container:         &ContainerInfo{InContainer: true, Runtime: "docker", Signal: "/.dockerenv"},
+		HostChecksSkipped: true,
+		Checks:            []CheckResult{{Name: "docker_socket", Status: StatusPass}},
+	}
+	updated := base.WithChecks([]CheckResult{
+		{Name: "docker_socket", Status: StatusPass},
+		{Name: "control_api", Status: StatusFail, Detail: "unreachable"},
+	})
+	if updated.OK {
+		t.Fatal("expected WithChecks to recompute OK=false")
+	}
+	if updated.Scope != "container" || !updated.HostChecksSkipped || updated.Container == nil || updated.Container.Runtime != "docker" {
+		t.Fatalf("WithChecks did not preserve metadata: %+v", updated)
+	}
 }

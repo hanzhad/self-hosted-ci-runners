@@ -28,44 +28,27 @@ func checkLinuxKernelVersion(ctx context.Context, fsys FS, runCmd CommandRunner,
 	const name = "linux_kernel"
 	const remediation = "Upgrade the host Linux kernel to 6.3 or newer for Sysbox."
 
-	raw := ""
-	if data, err := fsys.ReadFile(releasePath); err == nil {
-		raw = strings.TrimSpace(string(data))
-	}
-	if raw == "" {
-		out, err := runCmd(ctx, "uname", "-r")
-		if err != nil {
-			return CheckResult{
-				Name:        name,
-				Status:      StatusFail,
-				Detail:      fmt.Sprintf("read %s and uname -r failed: %v", releasePath, err),
-				Remediation: remediation,
-			}
-		}
-		raw = strings.TrimSpace(string(out))
-	}
-
-	major, minor, ok := parseKernelMajorMinor(raw)
-	if !ok {
+	kp := ProbeKernel(ctx, fsys, runCmd, releasePath)
+	if kp.Err != "" {
 		return CheckResult{
 			Name:        name,
 			Status:      StatusFail,
-			Detail:      fmt.Sprintf("cannot parse kernel release %q", raw),
+			Detail:      kp.Err,
 			Remediation: remediation,
 		}
 	}
-	if major < 6 || (major == 6 && minor < 3) {
+	if !kp.MeetsSysbox {
 		return CheckResult{
 			Name:        name,
 			Status:      StatusFail,
-			Detail:      fmt.Sprintf("kernel %s (%d.%d) is older than 6.3", raw, major, minor),
+			Detail:      fmt.Sprintf("kernel %s (%d.%d) is older than 6.3", kp.Raw, kp.Major, kp.Minor),
 			Remediation: remediation,
 		}
 	}
 	return CheckResult{
 		Name:   name,
 		Status: StatusPass,
-		Detail: fmt.Sprintf("kernel %s satisfies >= 6.3", raw),
+		Detail: fmt.Sprintf("kernel %s satisfies >= 6.3", kp.Raw),
 	}
 }
 
@@ -216,64 +199,37 @@ func isSysboxRuntimeEntry(rtName, runtimeType, rtPath string) bool {
 
 func checkDockerFSFtype(ctx context.Context, fsys FS, runCmd CommandRunner, daemonJSONPath, overrideRoot string) CheckResult {
 	const name = "docker_fs_ftype"
-	root := resolveDockerDataRoot(ctx, fsys, runCmd, daemonJSONPath, overrideRoot)
-	existingDir, err := nearestExistingDir(fsys, root)
-	if err != nil {
+	fp := ProbeDockerFS(ctx, fsys, runCmd, daemonJSONPath, overrideRoot)
+	if fp.Err != "" {
+		remediation := "Ensure the Docker data-root parent directory exists on ext4, btrfs, zfs, or xfs (ftype=1)."
+		if fp.FSType == "xfs" {
+			remediation = "Install xfsprogs and verify xfs_info reports ftype=1 for the Docker data-root."
+		} else if fp.ExistingDir != "" {
+			remediation = "Ensure stat or findmnt is available and verify the Docker backing filesystem."
+		}
 		return CheckResult{
 			Name:        name,
 			Status:      StatusFail,
-			Detail:      fmt.Sprintf("locate existing ancestor for %s: %v", root, err),
-			Remediation: "Ensure the Docker data-root parent directory exists on ext4, btrfs, zfs, or xfs (ftype=1).",
+			Detail:      fp.Err,
+			Remediation: remediation,
 		}
 	}
-
-	fsType, err := detectFilesystemType(ctx, runCmd, existingDir)
-	if err != nil {
-		return CheckResult{
-			Name:        name,
-			Status:      StatusFail,
-			Detail:      fmt.Sprintf("detect filesystem type for %s: %v", existingDir, err),
-			Remediation: "Ensure stat or findmnt is available and verify the Docker backing filesystem.",
-		}
-	}
-
-	switch fsType {
-	case "ext4", "btrfs", "zfs":
+	if fp.Supported {
 		return CheckResult{
 			Name:   name,
 			Status: StatusPass,
-			Detail: fmt.Sprintf("%s uses %s filesystem", existingDir, fsType),
+			Detail: fp.Detail,
 		}
-	case "xfs":
-		out, err := runCmd(ctx, "xfs_info", existingDir)
-		if err != nil {
-			return CheckResult{
-				Name:        name,
-				Status:      StatusFail,
-				Detail:      fmt.Sprintf("xfs_info %s failed: %v", existingDir, err),
-				Remediation: "Install xfsprogs and verify xfs_info reports ftype=1 for the Docker data-root.",
-			}
-		}
-		if hasXFSFtype1(string(out)) {
-			return CheckResult{
-				Name:   name,
-				Status: StatusPass,
-				Detail: fmt.Sprintf("%s uses xfs with ftype=1", existingDir),
-			}
-		}
-		return CheckResult{
-			Name:        name,
-			Status:      StatusFail,
-			Detail:      fmt.Sprintf("%s uses xfs without ftype=1", existingDir),
-			Remediation: "Reformat the Docker backing volume with mkfs.xfs -n ftype=1.",
-		}
-	default:
-		return CheckResult{
-			Name:        name,
-			Status:      StatusFail,
-			Detail:      fmt.Sprintf("%s uses unsupported overlay2 backing filesystem %q", existingDir, fsType),
-			Remediation: "Move Docker data-root onto ext4, btrfs, zfs, or xfs formatted with ftype=1.",
-		}
+	}
+	remediation := "Move Docker data-root onto ext4, btrfs, zfs, or xfs formatted with ftype=1."
+	if fp.FSType == "xfs" {
+		remediation = "Reformat the Docker backing volume with mkfs.xfs -n ftype=1."
+	}
+	return CheckResult{
+		Name:        name,
+		Status:      StatusFail,
+		Detail:      fp.Detail,
+		Remediation: remediation,
 	}
 }
 
