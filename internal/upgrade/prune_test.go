@@ -42,8 +42,9 @@ type pruneHarness struct {
 	orchMissing  bool
 	egressID     string
 	egressImage  string
-	replacedOrch bool
-	replacedEgr  bool
+	replacedOrch      bool
+	replacedOrchImage string
+	replacedEgr       bool
 
 	// Container list returned by `docker ps -a --no-trunc -q`.
 	psContainers []string
@@ -121,6 +122,26 @@ func containerInspectObj(id, name, imageID, configImage string, cmd, env []strin
 	}`, id, "/"+name, imageID, configImage, string(cmdJSON), string(envJSON), mounts)
 }
 
+func parseDockerCreateOrRun(args []string) (name, image string) {
+	for i := 1; i < len(args); i++ {
+		switch args[i] {
+		case "--name":
+			if i+1 < len(args) {
+				name = args[i+1]
+				i++
+			}
+		case "-v", "--mount", "--label", "--tmpfs", "--restart", "--user", "--group-add", "--cap-add", "--cap-drop", "--security-opt", "--add-host", "-e", "-p", "--network", "--ip", "--entrypoint":
+			i++
+		default:
+			if strings.HasPrefix(args[i], "-") {
+				continue
+			}
+			return name, args[i]
+		}
+	}
+	return name, ""
+}
+
 func (h *pruneHarness) runner() *mockRunner {
 	return &mockRunner{fn: func(ctx context.Context, name string, args ...string) ([]byte, []byte, error) {
 		h.mu.Lock()
@@ -139,14 +160,14 @@ func (h *pruneHarness) runner() *mockRunner {
 			}
 			return nil, nil, nil
 
-		case "run":
-			if len(args) >= 3 && args[2] == "--name" && len(args) >= 4 {
-				switch args[3] {
-				case DefaultOrchestratorContainer:
-					h.replacedOrch = true
-				case DefaultEgressContainer:
-					h.replacedEgr = true
-				}
+		case "run", "create":
+			name, img := parseDockerCreateOrRun(args)
+			switch name {
+			case DefaultOrchestratorContainer:
+				h.replacedOrch = true
+				h.replacedOrchImage = img
+			case DefaultEgressContainer:
+				h.replacedEgr = true
 			}
 			return []byte("cid-new\n"), nil, nil
 
@@ -172,7 +193,7 @@ func (h *pruneHarness) runner() *mockRunner {
 					}
 					img := h.orchImage
 					if h.replacedOrch {
-						if id := h.imageIDs[testOrchRepo+":v1.2.4"]; id != "" {
+						if id := h.imageIDs[h.replacedOrchImage]; id != "" {
 							img = id
 						}
 					}
@@ -524,6 +545,7 @@ func TestPruneDanglingImagesRespectsRepoDigestsAndProtection(t *testing.T) {
 func TestPruneProtectionSetCoversTargetsContainersConfigRunnerAndSharedDigest(t *testing.T) {
 	fc := newFakeControl(t, daemon.StatusSnapshot{TS: time.Now().UTC().Add(time.Minute)})
 	h := newPruneHarness()
+	h.orchCmd = append(h.orchCmd, "--runner-image", testRunnerRepo+":v1.2.4")
 	h.imageIDs[testOrchRepo+":v1.2.4"] = "sha256:orch-new"
 	h.imageIDs[testRunnerRepo+":v1.2.4"] = "sha256:runner-new"
 	// ConfigRunnerImage protects its ref and local ID.
