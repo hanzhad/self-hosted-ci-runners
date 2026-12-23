@@ -82,12 +82,12 @@ class ComposeRuntimeBindTest(unittest.TestCase):
         body = matching_entries[0]
         self.assertRegex(
             body,
-            r"^\s+source:\s*\$\{CI_RUNNERS_RUN_DIR:-/run/ci-runners\}\s*$",
+            r"(?m)^\s+source:\s*\$\{CI_RUNNERS_RUN_DIR:-/run/ci-runners\}\s*$",
             "bind mount source must default to /run/ci-runners via CI_RUNNERS_RUN_DIR",
         )
         self.assertRegex(
             body,
-            r"^\s+bind:\s*\n\s+create_host_path:\s*false\s*$",
+            r"(?m)^\s+bind:\s*\n\s+create_host_path:\s*false\s*$",
             "bind mount must set bind.create_host_path: false",
         )
 

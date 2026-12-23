@@ -78,7 +78,7 @@ if [ "$direct" -eq 1 ] && [ -n "$lima" ]; then
   die "Do not combine --direct with --lima."
 fi
 
-printf 'Notice: ci-runners stores your GitHub PAT only in RAM (tmpfs), never written to disk, and wiped on container restart or host reboot.\n' >&2
+printf 'Notice: ci-runners stores your GitHub PAT only in RAM (tmpfs), never written to disk, and wiped on host reboot.\n' >&2
 printf 'Enter GitHub PAT: ' >&2
 IFS= read -r -s token || true
 if [ -t 0 ]; then

@@ -13,8 +13,6 @@ services:
     # Set DOCKER_GID=$(stat -c '%g' /var/run/docker.sock) when host docker GID differs from 999.
     group_add:
       - "${DOCKER_GID:-999}"
-    tmpfs:
-      - /run/ci-runners:rw,noexec,nosuid,nodev,mode=0755,uid=65532,gid=65532
     environment:
       XDG_CONFIG_HOME: /etc
       XDG_STATE_HOME: /var/lib
@@ -25,6 +23,11 @@ services:
       CI_REGISTRY_CACHE_DIR: /var/lib/registry
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
+      - type: bind
+        source: ${CI_RUNNERS_RUN_DIR:-/run/ci-runners}
+        target: /run/ci-runners
+        bind:
+          create_host_path: false
       - ${CI_RUNNERS_CONFIG_DIR:-./config}:/etc/ci-runners:ro
       - ${CI_RUNNERS_STATE_DIR:-/var/lib/ci-runners}:/var/lib/ci-runners
       - ci-registry-data:/var/lib/registry
