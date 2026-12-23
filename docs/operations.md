@@ -192,7 +192,28 @@ export CI_RUNNER_IMAGE="ci-runner:local"
 docker compose up -d --build
 ```
 
-`docker-compose.yml` mounts `/run/ci-runners` as `tmpfs`, binds `127.0.0.1:47291`, and starts `orchestrator`, `egress`, and `registry`. Set `CI_RUNNERS_SOCKET` to override the socket path or `CI_REGISTRY_CACHE_CAP_GB` to cap registry disk usage. Set `CI_ORCHESTRATOR_IMAGE` to override the helper image used for isolated `ci-runner-cache` pruning.
+`docker-compose.yml` bind-mounts the host `tmpfs` `${CI_RUNNERS_RUN_DIR:-/run/ci-runners}` to `/run/ci-runners` (`create_host_path: false`), binds `127.0.0.1:47291`, and starts `orchestrator`, `egress`, and `registry`.
+
+### Host `tmpfs` Runtime Directory and One-Time Migration
+
+`orchestrator` expects `/run/ci-runners` on the host to be a dedicated `tmpfs` (`rw,nosuid,nodev,noexec,size=16m,mode=0755,uid=65532,gid=65532`). This keeps RAM-only credentials (`pat.d/` and `secrets.d/`), the `paused` marker, and `api.sock` across `ci-runners` container recreations until host reboot. `egress` and `registry` never mount `/run/ci-runners`.
+
+> [!WARNING]
+> On existing hosts migrating from the legacy anonymous container `tmpfs`, follow this one-time cutover:
+
+1. Provision and mount the host `tmpfs` (Linux VPS or WSL2):
+
+```sh
+sudo ci-runners setup --install-runtime-dir
+```
+
+2. Recreate the `ci-runners` container with the updated `docker-compose.yml`:
+
+```sh
+docker compose up -d --force-recreate orchestrator
+```
+
+3. Run one final `ci-runners unlock` (or `scripts/unlock.sh`) to restore RAM-only tokens in `/run/ci-runners/pat.d` (and `secrets.d/` if using GitHub Apps via `pin-vault`). Future container recreations preserve them until host reboot. Set `CI_RUNNERS_SOCKET` to override the socket path or `CI_REGISTRY_CACHE_CAP_GB` to cap registry disk usage. Set `CI_ORCHESTRATOR_IMAGE` to override the helper image used for isolated `ci-runner-cache` pruning.
 
 ### Host Cache (`ci-runner-cache`) and Safe Reset
 

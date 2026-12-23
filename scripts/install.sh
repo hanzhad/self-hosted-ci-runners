@@ -452,10 +452,21 @@ EOF
 
 run_setup_check() {
   log "running ci-runners setup --profile $PROFILE"
+  local setup_out=""
+  local setup_rc=0
   if [ "$PLATFORM" = "darwin" ]; then
-    CI_RUNNERS_LIMA_INSTANCE="$LIMA_NAME" "$SYMLINK_PATH" setup --profile "$PROFILE" --config "$CONFIG_FILE"
+    setup_out=$(CI_RUNNERS_LIMA_INSTANCE="$LIMA_NAME" "$SYMLINK_PATH" setup --profile "$PROFILE" --config "$CONFIG_FILE" 2>&1) || setup_rc=$?
   else
-    "$SYMLINK_PATH" setup --profile "$PROFILE" --config "$CONFIG_FILE"
+    setup_out=$("$SYMLINK_PATH" setup --profile "$PROFILE" --config "$CONFIG_FILE" 2>&1) || setup_rc=$?
+  fi
+  if [ -n "$setup_out" ]; then
+    printf '%s\n' "$setup_out"
+  fi
+  if printf '%s\n' "$setup_out" | grep -Eq '^\[FAIL\][[:space:]]+runtime_tmpfs:'; then
+    die "runtime_tmpfs check failed. Run: sudo ci-runners setup --install-runtime-dir"
+  fi
+  if [ "$setup_rc" -ne 0 ]; then
+    exit "$setup_rc"
   fi
 }
 
