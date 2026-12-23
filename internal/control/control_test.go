@@ -29,6 +29,7 @@ type stubController struct {
 	mu       sync.Mutex
 	snapshot daemon.StatusSnapshot
 	pauseErr error
+	pausedAt time.Time
 	resErr   error
 }
 
@@ -38,14 +39,18 @@ func (s *stubController) Snapshot() daemon.StatusSnapshot {
 	return s.snapshot.Clone()
 }
 
-func (s *stubController) Pause() error {
+func (s *stubController) Pause() (time.Time, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.pauseErr != nil {
-		return s.pauseErr
+		return time.Time{}, s.pauseErr
 	}
 	s.snapshot.Paused = true
-	return nil
+	ts := s.pausedAt
+	if ts.IsZero() {
+		ts = time.Now().UTC()
+	}
+	return ts, nil
 }
 
 func (s *stubController) Resume() error {
