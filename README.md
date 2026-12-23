@@ -117,6 +117,19 @@ Automatic guardrails pause new pod launches when host capacity tightens:
 - **Drain mode (`mega`):** Halts new launches and drains active pods when a `mega` job queues.
 - **`cache_max_gb`:** Caps the shared `ci-runner-cache` volume (`/mnt/cache`) at `20` GiB by default (minimum `1`). `orchestrator` prunes oldest entries asynchronously in an isolated `--rm --network none` helper container down to `80%` while protecting entries used within `3600` seconds. Run `docker volume rm ci-runner-cache` when idle to reset the cache safely.
 
+## Zero-Unlock Upgrades
+
+Once `/run/ci-runners` is provisioned as a host `tmpfs` (`sudo ci-runners setup --install-runtime-dir`), upgrade `runner`, `egress`, and `orchestrator` without re-unlocking credentials:
+
+```sh
+ci-runners upgrade --dry-run
+ci-runners upgrade --version v1.2.3
+ci-runners upgrade --only runner,egress --json
+ci-runners upgrade --detach --version v1.2.3
+```
+
+See [Operations Runbook](docs/operations.md#zero-unlock-upgrades-ci-runners-upgrade) for all flags, exit codes (`0`/`1`/`2`/`3`), detached helper isolation, and cross-platform forwarding (`wsl.exe` / `limactl shell`).
+
 ## Control API, Status Schema, and MCP
 
 - **`status.schema.json`:** `GET /status` and `ci-runners status --json` emit a `schema: 1` JSON payload. It reports lock state, slots, pods, queue depth, `cache_bytes`, `cache_max_bytes`, rate limits, memory floor, and load.
