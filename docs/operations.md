@@ -206,7 +206,10 @@ Each runner pod mounts the shared `ci-runner-cache` Docker volume at `/mnt/cache
 
 ## 3. Token Permissions and RAM-Only Unlock
 
-Create one fine-grained GitHub PAT per owner or organization with these permissions:
+> [!TIP]
+> **Recommended:** Use GitHub Apps instead of long-lived PATs. See the [GitHub Apps Guide](github-apps.md) for recommended topologies (solo, untrusted VPS, team/org), double opt-in, `PEM` key lifecycle, `pin-vault` setup, and post-migration PAT cleanup.
+
+If you still use PAT fallback during migration, create one fine-grained GitHub PAT per owner or organization with these permissions:
 
 - **Administration:** Read & Write (registers single-use JIT runners).
 - **Actions:** Read & Write (polls queued workflow jobs).
