@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"os/exec"
 	"strconv"
@@ -78,6 +79,13 @@ type DockerClient interface {
 	StopPod(ctx context.Context, podName string) error
 	ForceRemovePod(ctx context.Context, podName string) error
 }
+
+// PodMemorySampler samples live memory usage (in MiB) for active runner pods.
+type PodMemorySampler interface {
+	SamplePodMemoryMiB(ctx context.Context, podNames []string) (map[string]int, error)
+}
+
+var _ PodMemorySampler = (*CLIDockerClient)(nil)
 
 // CommandRunner executes an external command and returns combined stdout/stderr output.
 type CommandRunner func(ctx context.Context, name string, args ...string) ([]byte, error)
@@ -618,4 +626,148 @@ func readContainerMemoryPeakMiB(ctx context.Context, podName string) (int, bool)
 		}
 	}
 	return 0, false
+}
+
+// SamplePodMemoryMiB queries live memory usage for active runner pods via docker stats.
+func (c *CLIDockerClient) SamplePodMemoryMiB(ctx context.Context, podNames []string) (map[string]int, error) {
+	names := normalizePodNames(podNames)
+	if len(names) == 0 {
+		return nil, nil
+	}
+	baseArgs := []string{"stats", "--no-stream", "--no-trunc", "--format", "{{json .}}"}
+	args := append(append([]string(nil), baseArgs...), names...)
+	out, err := c.runCmd(ctx, "docker", args...)
+	samples := parseDockerStatsLines(out)
+	if err == nil {
+		return samples, nil
+	}
+	if len(samples) == 0 && len(names) > 1 {
+		if samples == nil {
+			samples = make(map[string]int)
+		}
+		for _, name := range names {
+			if ctx.Err() != nil {
+				break
+			}
+			perOut, perErr := c.runCmd(ctx, "docker", append(append([]string(nil), baseArgs...), name)...)
+			if perErr != nil && len(perOut) == 0 {
+				continue
+			}
+			for pod, mib := range parseDockerStatsLines(perOut) {
+				if mib > samples[pod] {
+					samples[pod] = mib
+				}
+			}
+		}
+	}
+	if len(samples) > 0 {
+		return samples, nil
+	}
+	return nil, fmt.Errorf("docker stats: %w (%s)", err, strings.TrimSpace(string(out)))
+}
+
+type dockerStatsLine struct {
+	Name      string `json:"Name"`
+	Container string `json:"Container"`
+	MemUsage  string `json:"MemUsage"`
+}
+
+func normalizePodNames(podNames []string) []string {
+	seen := make(map[string]bool, len(podNames))
+	out := make([]string, 0, len(podNames))
+	for _, raw := range podNames {
+		name := strings.TrimSpace(raw)
+		if name == "" || seen[name] {
+			continue
+		}
+		seen[name] = true
+		out = append(out, name)
+	}
+	return out
+}
+
+func parseDockerStatsLines(raw []byte) map[string]int {
+	samples := make(map[string]int)
+	scanner := bufio.NewScanner(bytes.NewReader(raw))
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" || !strings.HasPrefix(line, "{") {
+			continue
+		}
+		var item dockerStatsLine
+		if err := json.Unmarshal([]byte(line), &item); err != nil {
+			continue
+		}
+		name := strings.TrimPrefix(strings.TrimSpace(item.Name), "/")
+		if name == "" {
+			name = strings.TrimPrefix(strings.TrimSpace(item.Container), "/")
+		}
+		if name == "" {
+			continue
+		}
+		mib, ok := parseDockerMemoryMiB(item.MemUsage)
+		if !ok {
+			continue
+		}
+		if mib > samples[name] {
+			samples[name] = mib
+		}
+	}
+	return samples
+}
+
+func parseDockerMemoryMiB(memUsage string) (int, bool) {
+	left, _, _ := strings.Cut(memUsage, "/")
+	s := strings.TrimSpace(left)
+	if s == "" || s == "--" || strings.EqualFold(s, "N/A") {
+		return 0, false
+	}
+	i := 0
+	for i < len(s) && ((s[i] >= '0' && s[i] <= '9') || s[i] == '.') {
+		i++
+	}
+	if i == 0 {
+		return 0, false
+	}
+	val, err := strconv.ParseFloat(s[:i], 64)
+	if err != nil || math.IsNaN(val) || math.IsInf(val, 0) || val <= 0 {
+		return 0, false
+	}
+	unit := strings.ToLower(strings.TrimSpace(s[i:]))
+	var mult float64
+	switch unit {
+	case "b":
+		mult = 1
+	case "kib":
+		mult = 1024
+	case "mib":
+		mult = 1024 * 1024
+	case "gib":
+		mult = 1024 * 1024 * 1024
+	case "tib":
+		mult = 1024 * 1024 * 1024 * 1024
+	case "pib":
+		mult = 1024 * 1024 * 1024 * 1024 * 1024
+	case "kb":
+		mult = 1000
+	case "mb":
+		mult = 1000 * 1000
+	case "gb":
+		mult = 1000 * 1000 * 1000
+	case "tb":
+		mult = 1000 * 1000 * 1000 * 1000
+	case "pb":
+		mult = 1000 * 1000 * 1000 * 1000 * 1000
+	default:
+		return 0, false
+	}
+	mibFloat := (val * mult) / (1024 * 1024)
+	if math.IsNaN(mibFloat) || math.IsInf(mibFloat, 0) || mibFloat <= 0 {
+		return 0, false
+	}
+	mib := int(math.Ceil(mibFloat))
+	if mib <= 0 {
+		return 0, false
+	}
+	return mib, true
 }

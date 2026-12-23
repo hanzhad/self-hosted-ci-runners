@@ -194,6 +194,11 @@ func WithProfileStore(store *profiles.Store) Option {
 	}
 }
 
+const (
+	defaultPodMemorySampleTimeout = 5 * time.Second
+	defaultPodMemoryPeakTimeout   = 2 * time.Second
+)
+
 // WithPodMemoryPeakReader overrides the best-effort pod peak memory reader (in MiB).
 func WithPodMemoryPeakReader(fn func(ctx context.Context, podName string) (int, bool)) Option {
 	return func(d *Daemon) {
@@ -203,11 +208,21 @@ func WithPodMemoryPeakReader(fn func(ctx context.Context, podName string) (int, 
 	}
 }
 
+// WithPodMemorySampler overrides the live pod memory sampler (in MiB).
+func WithPodMemorySampler(fn func(ctx context.Context, podNames []string) (map[string]int, error)) Option {
+	return func(d *Daemon) {
+		if fn != nil {
+			d.samplePodMemory = fn
+		}
+	}
+}
+
 type trackedPodMeta struct {
-	repo        string
-	jobName     string
-	workflowSHA string
-	startedAt   time.Time
+	repo          string
+	jobName       string
+	workflowSHA   string
+	startedAt     time.Time
+	peakMemoryMiB int
 }
 
 // Daemon coordinates forge polling, pure scheduling, container lifecycle,
@@ -241,6 +256,7 @@ type Daemon struct {
 	directEgressCheck      func(context.Context) error
 	profileStore           *profiles.Store
 	readPodMemoryPeak      func(ctx context.Context, podName string) (int, bool)
+	samplePodMemory        func(ctx context.Context, podNames []string) (map[string]int, error)
 	trackedPods            map[string]trackedPodMeta
 	reapedPodNames         map[string]bool
 
@@ -294,12 +310,21 @@ func NewDaemon(
 		directEgressCheck: func(ctx context.Context) error {
 			return CheckDirectEgressReady(ctx, defaultCommandRunner)
 		},
-		readPodMemoryPeak: readContainerMemoryPeakMiB,
 		trackedPods:       make(map[string]trackedPodMeta),
 		reapedPodNames:    make(map[string]bool),
 	}
 	for _, opt := range opts {
 		opt(d)
+	}
+	if !d.runtimeProfile.IsVM() {
+		if d.readPodMemoryPeak == nil {
+			d.readPodMemoryPeak = readContainerMemoryPeakMiB
+		}
+		if d.samplePodMemory == nil {
+			if sampler, ok := docker.(PodMemorySampler); ok {
+				d.samplePodMemory = sampler.SamplePodMemoryMiB
+			}
+		}
 	}
 	if !d.runnerImagePinned {
 		if img := strings.TrimSpace(cfg.RunnerImage); img != "" {
@@ -598,6 +623,7 @@ func (d *Daemon) RunOnce(ctx context.Context) (time.Duration, error) {
 		Repos:             make([]RepoStatus, 0),
 	})
 
+	d.sampleActivePodMemory(ctx, activePods)
 	d.recordCompletedPodProfiles(ctx, activePods, now)
 
 	if cleanErr := d.docker.CleanupExitedPods(ctx); cleanErr != nil {
@@ -1425,6 +1451,58 @@ func configuredOwners(repos []string) []string {
 	return owners
 }
 
+func (d *Daemon) sampleActivePodMemory(ctx context.Context, activePods []scheduler.PodState) {
+	if d.samplePodMemory == nil || len(activePods) == 0 {
+		return
+	}
+	d.mu.RLock()
+	if len(d.trackedPods) == 0 {
+		d.mu.RUnlock()
+		return
+	}
+	seen := make(map[string]bool, len(activePods))
+	podNames := make([]string, 0, len(activePods))
+	for _, pod := range activePods {
+		key := podTrackingKey(pod)
+		if key == "" || seen[key] {
+			continue
+		}
+		if _, ok := d.trackedPods[key]; ok {
+			seen[key] = true
+			podNames = append(podNames, key)
+		}
+	}
+	d.mu.RUnlock()
+	if len(podNames) == 0 {
+		return
+	}
+	sampleCtx, cancel := context.WithTimeout(ctx, defaultPodMemorySampleTimeout)
+	defer cancel()
+	samples, err := d.samplePodMemory(sampleCtx, podNames)
+	if err != nil {
+		d.logf("pod memory stats sample warning: %v", err)
+		return
+	}
+	if len(samples) == 0 {
+		return
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for name, mib := range samples {
+		if mib <= 0 {
+			continue
+		}
+		meta, ok := d.trackedPods[name]
+		if !ok {
+			continue
+		}
+		if mib > meta.peakMemoryMiB {
+			meta.peakMemoryMiB = mib
+			d.trackedPods[name] = meta
+		}
+	}
+}
+
 func (d *Daemon) recordCompletedPodProfiles(ctx context.Context, activePods []scheduler.PodState, now time.Time) {
 	if len(d.trackedPods) == 0 && len(d.reapedPodNames) == 0 {
 		return
@@ -1448,9 +1526,12 @@ func (d *Daemon) recordCompletedPodProfiles(ctx context.Context, activePods []sc
 		if d.profileStore == nil {
 			continue
 		}
-		peakMiB := 0
+		peakMiB := meta.peakMemoryMiB
 		if d.readPodMemoryPeak != nil {
-			if mib, ok := d.readPodMemoryPeak(ctx, podKey); ok && mib > 0 {
+			peakCtx, cancel := context.WithTimeout(ctx, defaultPodMemoryPeakTimeout)
+			mib, ok := d.readPodMemoryPeak(peakCtx, podKey)
+			cancel()
+			if ok && mib > peakMiB {
 				peakMiB = mib
 			}
 		}
