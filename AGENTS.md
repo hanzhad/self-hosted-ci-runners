@@ -3,7 +3,7 @@
 - **Workflow:** Work on a feature branch and open a pull request with full context. Ensure CI (`test`, `go`, and `scan`) passes before merging.
 - **Commits:** Use Conventional Commits (`feat:`, `fix:`, `chore:`, `docs:`, `test:`, `refactor:`).
 - **Go 1.25 conventions:** Build packages under `github.com/hanzhad/self-hosted-ci-runners` with Go `1.25`. Prefer the Go standard library and use `gopkg.in/yaml.v3` for `config.yaml` parsing.
-- **Go verification:** Run `go test -race ./...` and `go vet ./...`. Build static `CGO_ENABLED=0` Linux (`ci-runners`) and Windows (`ci-runners.exe`) binaries outside tracked paths, and verify `ci-runners --version` inside `alpine:3.24`.
+- **Go verification:** Run `bash scripts/verify-go.sh` (or use `mktemp -d` + `trap 'rm -rf ...' EXIT`, never fixed `/tmp/*` paths) to execute `go test -race ./...`, `go vet ./...`, build static `CGO_ENABLED=0` Linux (`ci-runners`) and Windows (`ci-runners.exe`) binaries outside tracked paths, and verify `ci-runners --version` inside `alpine:3.24`.
 - **Shell and Python tests:** Keep `python3 -m unittest discover -s tests -v`, `bash tests/test-install-sh.sh`, and `bash tests/test-unlock-sh.sh` passing.
 - **GitHub Actions:** Pin every `uses:` action in `.github/workflows/` to a full 40-hex commit SHA.
 - **Public safety (`scripts/scan.py`):** Never commit compiled binaries, credentials, personal emails, non-generic home paths, or external repository `#` references. Pass `python3 scripts/scan.py --tree .` and `python3 scripts/scan.py --history`.

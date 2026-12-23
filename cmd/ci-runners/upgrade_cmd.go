@@ -21,12 +21,14 @@ import (
 	"time"
 
 	"github.com/hanzhad/self-hosted-ci-runners/internal/auth"
+	"github.com/hanzhad/self-hosted-ci-runners/internal/config"
 	"github.com/hanzhad/self-hosted-ci-runners/internal/daemon"
 	"github.com/hanzhad/self-hosted-ci-runners/internal/upgrade"
 )
 
 const (
 	dockerSocketPath    = "/var/run/docker.sock"
+	configMountPath     = "/etc/ci-runners"
 	defaultLimaInstance = "ci-runners"
 	upgradeHelperLabel  = "ci-runners.upgrade-helper"
 	upgradeHelperUser   = "65532:65532"
@@ -40,8 +42,10 @@ type upgradePlan struct {
 	AllowPATWipe          bool                `json:"allow_pat_wipe,omitempty"`
 	NoRollback            bool                `json:"no_rollback,omitempty"`
 	DryRun                bool                `json:"dry_run,omitempty"`
+	NoPrune               bool                `json:"no_prune,omitempty"`
 	OrchestratorContainer string              `json:"orchestrator_container,omitempty"`
 	EgressContainer       string              `json:"egress_container,omitempty"`
+	ConfigRunnerImage     string              `json:"config_runner_image,omitempty"`
 	DrainTimeout          string              `json:"drain_timeout,omitempty"`
 	HealthTimeout         string              `json:"health_timeout,omitempty"`
 }
@@ -51,6 +55,8 @@ type upgradeJSONOutput struct {
 	UpdatedComponents []upgrade.Component `json:"updated_components"`
 	SkippedComponents []upgrade.Component `json:"skipped_components"`
 	Warnings          []string            `json:"warnings"`
+	PrunedImages      []string            `json:"pruned_images"`
+	WouldPruneImages  []string            `json:"would_prune_images,omitempty"`
 	RolledBack        bool                `json:"rolled_back"`
 	RollbackFailed    bool                `json:"rollback_failed,omitempty"`
 	HelperContainerID string              `json:"helper_container_id,omitempty"`
@@ -88,6 +94,7 @@ func runUpgradeCmd(args []string, stdout, stderr io.Writer, deps cliDeps) int {
 		healthRaw  string
 		dryRun     bool
 		noRollback bool
+		noPrune    bool
 		allowWipe  bool
 		detach     bool
 		jsonOut    bool
@@ -102,6 +109,7 @@ func runUpgradeCmd(args []string, stdout, stderr io.Writer, deps cliDeps) int {
 	fs.StringVar(&healthRaw, "health-timeout", upgrade.DefaultHealthTimeout.String(), "Post-start health timeout duration")
 	fs.BoolVar(&dryRun, "dry-run", false, "Print planned changes without pulling images or modifying containers")
 	fs.BoolVar(&noRollback, "no-rollback", false, "Keep failed container for inspection instead of rolling back")
+	fs.BoolVar(&noPrune, "no-prune", false, "Skip pruning superseded image tags after upgrade")
 	fs.BoolVar(&allowWipe, "allow-pat-wipe", false, "Allow recreating a legacy anonymous /run/ci-runners tmpfs")
 	fs.BoolVar(&detach, "detach", false, "Run the upgrade inside a detached helper container")
 	fs.BoolVar(&jsonOut, "json", false, "Emit machine-readable JSON output")
@@ -140,6 +148,7 @@ func runUpgradeCmd(args []string, stdout, stderr io.Writer, deps cliDeps) int {
 		AllowPATWipe:          allowWipe,
 		NoRollback:            noRollback,
 		DryRun:                dryRun,
+		NoPrune:               noPrune,
 		OrchestratorContainer: cmp.Or(strings.TrimSpace(orchName), upgrade.DefaultOrchestratorContainer),
 		EgressContainer:       cmp.Or(strings.TrimSpace(egressName), upgrade.DefaultEgressContainer),
 		DrainTimeout:          drainTimeout.String(),
@@ -161,6 +170,7 @@ func runUpgradeCmd(args []string, stdout, stderr io.Writer, deps cliDeps) int {
 		AllowPATWipe:          plan.AllowPATWipe,
 		NoRollback:            plan.NoRollback,
 		DryRun:                plan.DryRun,
+		NoPrune:               plan.NoPrune,
 		OrchestratorContainer: plan.OrchestratorContainer,
 		EgressContainer:       plan.EgressContainer,
 		DefaultRunnerImage:    daemon.DefaultRunnerImage,
@@ -170,6 +180,7 @@ func runUpgradeCmd(args []string, stdout, stderr io.Writer, deps cliDeps) int {
 	}
 
 	if deps.upgradeRunner != nil {
+		opts.ConfigRunnerImage = loadConfigRunnerImage(ctx, deps.upgradeDocker, plan.OrchestratorContainer, nil)
 		return emitUpgradeResult(stdout, stderr, jsonOut, plan.DryRun, plan.Components, "", deps.upgradeRunner(ctx, opts))
 	}
 
@@ -185,6 +196,7 @@ func runUpgradeCmd(args []string, stdout, stderr io.Writer, deps cliDeps) int {
 	if err != nil {
 		return emitUpgradeResult(stdout, stderr, jsonOut, plan.DryRun, plan.Components, "", upgrade.Result{ExitCode: upgrade.ExitFailed, Err: err})
 	}
+	opts.ConfigRunnerImage = loadConfigRunnerImage(ctx, runner, plan.OrchestratorContainer, nil)
 	opts.Runner = runner
 	opts.VerifyTmpfs = verify
 	opts.Control = ctrl
@@ -248,9 +260,11 @@ func runUpgradeHelperCmd(args []string, stdout, stderr io.Writer, deps cliDeps) 
 		AllowPATWipe:          plan.AllowPATWipe,
 		NoRollback:            plan.NoRollback,
 		DryRun:                plan.DryRun,
+		NoPrune:               plan.NoPrune,
 		OrchestratorContainer: cmp.Or(plan.OrchestratorContainer, upgrade.DefaultOrchestratorContainer),
 		EgressContainer:       cmp.Or(plan.EgressContainer, upgrade.DefaultEgressContainer),
 		DefaultRunnerImage:    daemon.DefaultRunnerImage,
+		ConfigRunnerImage:     plan.ConfigRunnerImage,
 		Version:               plan.Version,
 		DrainTimeout:          drainTimeout,
 		HealthTimeout:         healthTimeout,
@@ -310,6 +324,20 @@ func launchDetachedUpgradeHelper(ctx context.Context, plan upgradePlan, deps cli
 		return "", fmt.Errorf("%s missing bind mount for %s", plan.OrchestratorContainer, upgrade.StateMountPath)
 	}
 
+	if strings.TrimSpace(plan.ConfigRunnerImage) == "" {
+		plan.ConfigRunnerImage = loadConfigRunnerImage(ctx, runner, plan.OrchestratorContainer, &spec)
+	}
+
+	helperImage := spec.Image
+	if !plan.DryRun && slices.Contains(plan.Components, upgrade.ComponentOrchestrator) {
+		if target := upgrade.ApplyVersion(spec.ConfigImage, plan.Version); target != "" {
+			if _, pullErr, err := runner.Run(ctx, "docker", "pull", target); err != nil {
+				return "", fmt.Errorf("pull helper image %s: %s: %w", target, strings.TrimSpace(string(pullErr)), err)
+			}
+			helperImage = target
+		}
+	}
+
 	planRaw, err := json.Marshal(plan)
 	if err != nil {
 		return "", fmt.Errorf("encode upgrade plan: %w", err)
@@ -325,7 +353,7 @@ func launchDetachedUpgradeHelper(ctx context.Context, plan upgradePlan, deps cli
 
 	dockerArgs, err := upgrade.BuildHelperDockerArgs(upgrade.HelperSpec{
 		Name:     fmt.Sprintf("ci-runners-upgrade-helper-%d", time.Now().Unix()),
-		Image:    spec.Image,
+		Image:    helperImage,
 		User:     upgradeHelperUser,
 		GroupAdd: groupAdd,
 		Network:  controlNet,
@@ -394,6 +422,27 @@ func resolveHelperControlClient(ctx context.Context, runner upgrade.CommandRunne
 	}
 	baseURL := fmt.Sprintf("http://%s:%d", orchName, port)
 	return upgrade.NewControlClient(baseURL, upgrade.ControlHostHeader(port), tok.Value(), &http.Client{Timeout: 15 * time.Second}), nil
+}
+
+func loadConfigRunnerImage(ctx context.Context, runner upgrade.CommandRunner, orchName string, spec *upgrade.ContainerSpec) string {
+	if spec == nil && runner != nil {
+		if raw, _, err := runner.Run(ctx, "docker", "inspect", orchName); err == nil {
+			if parsed, pErr := upgrade.ParseContainerInspect(raw); pErr == nil {
+				spec = &parsed
+			}
+		}
+	}
+	if spec != nil {
+		if mnt, ok := spec.FindMount(configMountPath); ok && mnt.Type == "bind" && strings.TrimSpace(mnt.Source) != "" {
+			if cfg, err := config.Load(filepath.Join(mnt.Source, "config.yaml")); err == nil {
+				return strings.TrimSpace(cfg.RunnerImage)
+			}
+		}
+	}
+	if cfg, err := config.Load(""); err == nil {
+		return strings.TrimSpace(cfg.RunnerImage)
+	}
+	return ""
 }
 
 func loadAPITokenFromContainerMount(ctx context.Context, runner upgrade.CommandRunner, orchName string) (auth.APIToken, error) {
@@ -468,6 +517,14 @@ func emitUpgradeResult(stdout, stderr io.Writer, jsonOut, dryRun bool, requested
 			}
 		}
 	}
+	pruned := res.PrunedImages
+	if pruned == nil || dryRun || helperID != "" || code != upgrade.ExitOK {
+		pruned = []string{}
+	}
+	var wouldPrune []string
+	if dryRun && helperID == "" && code == upgrade.ExitOK && len(res.WouldPruneImages) > 0 {
+		wouldPrune = res.WouldPruneImages
+	}
 
 	if jsonOut {
 		payload := upgradeJSONOutput{
@@ -475,6 +532,8 @@ func emitUpgradeResult(stdout, stderr io.Writer, jsonOut, dryRun bool, requested
 			UpdatedComponents: updated,
 			SkippedComponents: skipped,
 			Warnings:          warnings,
+			PrunedImages:      pruned,
+			WouldPruneImages:  wouldPrune,
 			RolledBack:        res.RolledBack,
 			RollbackFailed:    res.RollbackFailed,
 			HelperContainerID: helperID,
@@ -504,13 +563,22 @@ func emitUpgradeResult(stdout, stderr io.Writer, jsonOut, dryRun bool, requested
 			parts[i] = string(c)
 		}
 		_, _ = fmt.Fprintf(stdout, "upgraded: %s\n", strings.Join(parts, ", "))
+		if len(pruned) > 0 {
+			_, _ = fmt.Fprintf(stdout, "pruned: %s\n", strings.Join(pruned, ", "))
+		}
 		return code
 	}
 	if dryRun {
 		_, _ = fmt.Fprintln(stdout, "dry-run")
+		if len(wouldPrune) > 0 {
+			_, _ = fmt.Fprintf(stdout, "would prune: %s\n", strings.Join(wouldPrune, ", "))
+		}
 		return code
 	}
 	_, _ = fmt.Fprintln(stdout, "up to date")
+	if len(pruned) > 0 {
+		_, _ = fmt.Fprintf(stdout, "pruned: %s\n", strings.Join(pruned, ", "))
+	}
 	return code
 }
 

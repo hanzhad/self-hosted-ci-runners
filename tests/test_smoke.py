@@ -1,5 +1,6 @@
 import importlib.util
 import pathlib
+import subprocess
 import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -48,6 +49,16 @@ class SmokeTest(unittest.TestCase):
                 (ROOT / rel).exists(),
                 f"legacy v1 runtime path still exists: {rel}",
             )
+
+    def test_verify_go_sh(self):
+        proc = subprocess.run(
+            ["bash", "tests/test-verify-go-sh.sh"],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
 
 
 if __name__ == "__main__":
