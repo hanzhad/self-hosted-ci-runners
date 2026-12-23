@@ -51,6 +51,7 @@ type cliDeps struct {
 	setupChecker         func(context.Context) setup.Report
 	setupCheckerWithOpts func(context.Context, setup.Options) setup.Report
 	firewallInstaller    func(context.Context, setup.FirewallInstallOptions) error
+	runtimeDirInstaller  func(context.Context, setup.RuntimeDirInstallOptions) error
 }
 
 func defaultCLIDeps() cliDeps {
@@ -102,6 +103,13 @@ func runCLI(args []string, stdin io.Reader, stdout, stderr io.Writer, deps cliDe
 	case "unlock":
 		if err := runUnlockCmd(rest, stdin, stdout, stderr, deps); err != nil {
 			fmt.Fprintf(stderr, "ci-runners unlock: %v\n", err)
+			return 1
+		}
+		return 0
+
+	case "lock":
+		if err := runLockCmd(rest, stdout, stderr, deps); err != nil {
+			fmt.Fprintf(stderr, "ci-runners lock: %v\n", err)
 			return 1
 		}
 		return 0
@@ -182,6 +190,7 @@ func printUsage(w io.Writer) {
 	_, _ = fmt.Fprintln(w, "Commands:")
 	_, _ = fmt.Fprintln(w, "  daemon        Run the ci-runners scheduler daemon and Control API")
 	_, _ = fmt.Fprintln(w, "  unlock        Read a GitHub PAT from stdin and unlock the gate")
+	_, _ = fmt.Fprintln(w, "  lock          Scrub and remove unlocked GitHub PATs from pat.d")
 	_, _ = fmt.Fprintln(w, "  auth          Inspect forge auth providers and run guided auth setup")
 	_, _ = fmt.Fprintln(w, "  status        Show current gate status")
 	_, _ = fmt.Fprintln(w, "  pause         Pause spawning new runner containers")
@@ -936,11 +945,15 @@ func runSetupCmd(args []string, stdout, stderr io.Writer, deps cliDeps) error {
 	var asJSON bool
 	var printFirewall bool
 	var installFirewall bool
+	var printRuntimeDir bool
+	var installRuntimeDir bool
 	var profileRaw string
 	var configPath string
 	fs.BoolVar(&asJSON, "json", false, "Print readiness report as JSON")
 	fs.BoolVar(&printFirewall, "print-firewall", false, "Print the firewall script and systemd unit to stdout")
 	fs.BoolVar(&installFirewall, "install-firewall", false, "Install and enable ci-runners-firewall.service (requires root)")
+	fs.BoolVar(&printRuntimeDir, "print-runtime-dir", false, "Print the /run/ci-runners systemd mount unit and tmpfiles rule to stdout")
+	fs.BoolVar(&installRuntimeDir, "install-runtime-dir", false, "Install and enable the /run/ci-runners tmpfs mount unit (requires root)")
 	fs.StringVar(&profileRaw, "profile", "", "Runtime profile (kata-dragonball, kata-vz, sysbox, tart, qemu, hyperv)")
 	fs.StringVar(&configPath, "config", "", "Path to config.yaml")
 
@@ -953,8 +966,14 @@ func runSetupCmd(args []string, stdout, stderr io.Writer, deps cliDeps) error {
 	if printFirewall && installFirewall {
 		return errors.New("--print-firewall and --install-firewall cannot be used together")
 	}
-	if asJSON && (printFirewall || installFirewall) {
-		return errors.New("--json cannot be combined with --print-firewall or --install-firewall")
+	if printRuntimeDir && installRuntimeDir {
+		return errors.New("--print-runtime-dir and --install-runtime-dir cannot be used together")
+	}
+	if (printFirewall || installFirewall) && (printRuntimeDir || installRuntimeDir) {
+		return errors.New("firewall flags and runtime-dir flags cannot be used together")
+	}
+	if asJSON && (printFirewall || installFirewall || printRuntimeDir || installRuntimeDir) {
+		return errors.New("--json cannot be combined with --print-firewall, --install-firewall, --print-runtime-dir, or --install-runtime-dir")
 	}
 
 	profileOverride, err := validateProfileFlag(profileRaw)
@@ -964,6 +983,9 @@ func runSetupCmd(args []string, stdout, stderr io.Writer, deps cliDeps) error {
 
 	if printFirewall {
 		return setup.PrintFirewall(stdout, setup.DefaultFirewallScriptPath)
+	}
+	if printRuntimeDir {
+		return setup.PrintRuntimeDir(stdout, setup.DefaultRuntimeDir)
 	}
 
 	ctx := context.Background()
@@ -976,6 +998,17 @@ func runSetupCmd(args []string, stdout, stderr io.Writer, deps cliDeps) error {
 			return err
 		}
 		_, _ = fmt.Fprintf(stdout, "installed %s and enabled %s\n", setup.DefaultFirewallScriptPath, setup.DefaultFirewallUnitName)
+		return nil
+	}
+	if installRuntimeDir {
+		installer := deps.runtimeDirInstaller
+		if installer == nil {
+			installer = setup.InstallRuntimeDir
+		}
+		if err := installer(ctx, setup.RuntimeDirInstallOptions{}); err != nil {
+			return err
+		}
+		_, _ = fmt.Fprintf(stdout, "installed %s and %s\n", setup.DefaultRuntimeMountUnitPath, setup.DefaultRuntimeTmpfilesPath)
 		return nil
 	}
 
@@ -1293,5 +1326,41 @@ func runCachePruneHelperCmd(args []string, stdout, stderr io.Writer) error {
 		return fmt.Errorf("encode prune stats: %w", err)
 	}
 	_, _ = fmt.Fprintln(stdout, string(payload))
+	return nil
+}
+
+func runLockCmd(args []string, stdout, stderr io.Writer, deps cliDeps) error {
+	fs := flag.NewFlagSet("lock", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+
+	var owner string
+	var patDir string
+	fs.StringVar(&owner, "owner", "", "Remove only the PAT for this GitHub owner")
+	fs.StringVar(&patDir, "pat-dir", deps.defaultPATDir, "Directory containing tmpfs-backed PAT files")
+
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() > 0 {
+		return fmt.Errorf("unexpected positional arguments: %v", fs.Args())
+	}
+
+	var opts []auth.PATStoreOption
+	if deps.tmpfsChecker != nil {
+		opts = append(opts, auth.WithTmpfsChecker(deps.tmpfsChecker))
+	}
+	store := auth.NewPATStore(patDir, opts...)
+
+	if strings.TrimSpace(owner) != "" {
+		if err := store.Delete(owner); err != nil {
+			return err
+		}
+		_, _ = fmt.Fprintf(stdout, "locked %s\n", strings.ToLower(strings.TrimSpace(owner)))
+		return nil
+	}
+	if err := store.Lock(); err != nil {
+		return err
+	}
+	_, _ = fmt.Fprintln(stdout, "locked")
 	return nil
 }

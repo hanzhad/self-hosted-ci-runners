@@ -20,3 +20,11 @@ func scrubFileNoFollow(path string) error {
 	defer f.Close()
 	return scrubOpenFile(f)
 }
+
+func checkFileOwnership(_ os.FileInfo, _, _ uint32) error {
+	return nil
+}
+
+func checkFileOwnerEUID(_ os.FileInfo) error {
+	return nil
+}

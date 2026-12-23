@@ -54,3 +54,26 @@ func scrubFileNoFollow(path string) error {
 	defer f.Close()
 	return scrubOpenFile(f)
 }
+
+func checkFileOwnership(info os.FileInfo, wantUID, wantGID uint32) error {
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return fmt.Errorf("%w: unable to inspect file ownership", ErrBadOwnership)
+	}
+	if st.Uid != wantUID || st.Gid != wantGID {
+		return fmt.Errorf("%w: got %d:%d, want %d:%d", ErrBadOwnership, st.Uid, st.Gid, wantUID, wantGID)
+	}
+	return nil
+}
+
+func checkFileOwnerEUID(info os.FileInfo) error {
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return fmt.Errorf("%w: unable to inspect file ownership", ErrBadOwnership)
+	}
+	wantUID := uint32(os.Geteuid())
+	if st.Uid != wantUID {
+		return fmt.Errorf("%w: got uid %d, want %d", ErrBadOwnership, st.Uid, wantUID)
+	}
+	return nil
+}

@@ -88,5 +88,6 @@ func (c *CompositeTokenProvider) ListOwners() ([]OwnerTokenMeta, error) {
 
 func isFatalTokenProviderError(err error) bool {
 	return errors.Is(err, ErrInvalidOwner) || errors.Is(err, ErrNotTmpfs) ||
-		errors.Is(err, ErrSymlink) || errors.Is(err, ErrBadPermissions)
+		errors.Is(err, ErrSymlink) || errors.Is(err, ErrBadPermissions) ||
+		errors.Is(err, ErrBadOwnership)
 }

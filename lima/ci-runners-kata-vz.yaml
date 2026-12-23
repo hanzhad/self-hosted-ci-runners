@@ -48,10 +48,35 @@ provision:
       modprobe xt_physdev || true
 
       mkdir -p /run/ci-runners
-      if ! grep -q " /run/ci-runners " /etc/fstab; then
-        echo "tmpfs /run/ci-runners tmpfs rw,nosuid,nodev,mode=0755 0 0" >> /etc/fstab
+      if [ -f /etc/fstab ] && grep -q " /run/ci-runners " /etc/fstab; then
+        sed -i '\| /run/ci-runners |d' /etc/fstab
       fi
-      mountpoint -q /run/ci-runners || mount /run/ci-runners
+      cat <<'EOF' > /etc/systemd/system/run-ci\x2drunners.mount
+      [Unit]
+      Description=ci-runners runtime tmpfs
+      DefaultDependencies=no
+      After=local-fs-pre.target
+      Before=local-fs.target docker.service
+
+      [Mount]
+      What=tmpfs
+      Where=/run/ci-runners
+      Type=tmpfs
+      Options=rw,nosuid,nodev,noexec,size=16m,mode=0755,uid=65532,gid=65532
+
+      [Install]
+      WantedBy=local-fs.target
+      EOF
+      cat <<'EOF' > /etc/tmpfiles.d/ci-runners.conf
+      d /run/ci-runners 0755 65532 65532 -
+      EOF
+      systemctl daemon-reload
+      systemctl enable 'run-ci\x2drunners.mount'
+      if mountpoint -q /run/ci-runners; then
+        mount -o remount,rw,nosuid,nodev,noexec,size=16m,mode=0755,uid=65532,gid=65532 /run/ci-runners
+      else
+        systemctl start 'run-ci\x2drunners.mount'
+      fi
 
       systemctl enable --now docker
 

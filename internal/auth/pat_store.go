@@ -29,6 +29,8 @@ var (
 	ErrSymlink = errors.New("symbolic links are not permitted")
 	// ErrBadPermissions indicates a directory or file has unsafe permissions.
 	ErrBadPermissions = errors.New("unsafe file permissions")
+	// ErrBadOwnership indicates a directory or file has unexpected ownership.
+	ErrBadOwnership = errors.New("unexpected file ownership")
 )
 
 // OwnerTokenMeta describes a stored owner PAT without exposing the token value.
@@ -261,6 +263,92 @@ func (s *PATStore) verifyReadDir() error {
 	return s.tmpfsChecker(s.patDir)
 }
 
+// VerifyRuntimeTmpfs verifies that path is a non-symlink directory with mode 0755,
+// exact ownership wantUID:wantGID, and is backed by tmpfs.
+func VerifyRuntimeTmpfs(path string, wantUID, wantGID uint32) error {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return fmt.Errorf("stat runtime dir %q: %w", path, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("runtime dir %q: %w", path, ErrSymlink)
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("runtime dir %q is not a directory", path)
+	}
+	if err := checkFileMode(info, 0o755); err != nil {
+		return fmt.Errorf("runtime dir %q: %w", path, err)
+	}
+	if err := checkFileOwnership(info, wantUID, wantGID); err != nil {
+		return fmt.Errorf("runtime dir %q: %w", path, err)
+	}
+	return defaultTmpfsChecker(path)
+}
+
+// Delete verifies directory safety and tmpfs backing, then scrubs and removes
+// owner PAT and expiry files. Missing files are treated as already deleted.
+func (s *PATStore) Delete(owner string) error {
+	normOwner, err := NormalizeOwner(owner)
+	if err != nil {
+		return err
+	}
+	if err := s.verifyReadDir(); err != nil {
+		return err
+	}
+	if err := scrubAndRemovePATFile(filepath.Join(s.patDir, normOwner)); err != nil {
+		return fmt.Errorf("delete token for owner %q: %w", normOwner, err)
+	}
+	if err := scrubAndRemovePATFile(filepath.Join(s.patDir, normOwner+".expiry")); err != nil {
+		return fmt.Errorf("delete expiry for owner %q: %w", normOwner, err)
+	}
+	return nil
+}
+
+// Lock verifies directory safety and tmpfs backing, then scrubs and removes
+// all PAT files inside pat.d without touching sibling directories such as secrets.d.
+func (s *PATStore) Lock() error {
+	if err := s.verifyReadDir(); err != nil {
+		return err
+	}
+	entries, err := os.ReadDir(s.patDir)
+	if err != nil {
+		return fmt.Errorf("read pat dir: %w", err)
+	}
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		p := filepath.Join(s.patDir, entry.Name())
+		if err := scrubAndRemovePATFile(p); err != nil {
+			return fmt.Errorf("remove pat entry %q: %w", entry.Name(), err)
+		}
+	}
+	return nil
+}
+
+func scrubAndRemovePATFile(path string) error {
+	info, err := os.Lstat(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return ErrSymlink
+	}
+	if !info.Mode().IsRegular() {
+		return errors.New("not a regular file")
+	}
+	if err := scrubFileNoFollow(path); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return nil
+}
+
 func verifyPATDirInfo(path string, info os.FileInfo) error {
 	if info.Mode()&os.ModeSymlink != 0 {
 		return fmt.Errorf("pat dir %q: %w", path, ErrSymlink)
@@ -269,6 +357,9 @@ func verifyPATDirInfo(path string, info os.FileInfo) error {
 		return fmt.Errorf("pat dir %q is not a directory", path)
 	}
 	if err := checkFileMode(info, patDirMode); err != nil {
+		return fmt.Errorf("pat dir %q: %w", path, err)
+	}
+	if err := checkFileOwnerEUID(info); err != nil {
 		return fmt.Errorf("pat dir %q: %w", path, err)
 	}
 	return nil
@@ -285,7 +376,10 @@ func verifyRegularFile0600(path string) error {
 	if !info.Mode().IsRegular() {
 		return errors.New("not a regular file")
 	}
-	return checkFileMode(info, patFileMode)
+	if err := checkFileMode(info, patFileMode); err != nil {
+		return err
+	}
+	return checkFileOwnerEUID(info)
 }
 
 func rejectExistingSymlinkOrDir(path string) error {
