@@ -344,11 +344,14 @@ func launchDetachedUpgradeHelper(ctx context.Context, plan upgradePlan, deps cli
 	}
 	var groupAdd []string
 	gid := strings.TrimSpace(deps.upgradeDockerGID)
-	if gid == "" && len(spec.GroupAdd) > 0 {
-		gid = strings.TrimSpace(spec.GroupAdd[0])
-	}
 	if gid != "" {
 		groupAdd = []string{gid}
+	} else {
+		for _, g := range spec.GroupAdd {
+			if g = strings.TrimSpace(g); g != "" {
+				groupAdd = append(groupAdd, g)
+			}
+		}
 	}
 
 	dockerArgs, err := upgrade.BuildHelperDockerArgs(upgrade.HelperSpec{
