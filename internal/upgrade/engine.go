@@ -339,7 +339,48 @@ func Run(ctx context.Context, opts Options) Result {
 		check func(context.Context) error
 	}{
 		{ComponentEgress, egressSpec, func(ctx context.Context) error {
-			return CheckEgressTCP(ctx, opts.EgressContainer, []int{3128, 5000}, opts.DialEgress)
+			insp, err := inspectContainer(ctx, opts.Runner, opts.EgressContainer)
+			if err != nil {
+				return fmt.Errorf("inspect egress: %w", err)
+			}
+			if !insp.Running {
+				return fmt.Errorf("egress container %s not running", opts.EgressContainer)
+			}
+			if pulledIDs[ComponentEgress] != "" && insp.Image != pulledIDs[ComponentEgress] {
+				return fmt.Errorf("egress image mismatch: got %s want %s", insp.Image, pulledIDs[ComponentEgress])
+			}
+			host := opts.EgressContainer
+			if !opts.InContainer {
+				host = ""
+				if ctrlNet, ok := insp.ControlNetwork(); ok {
+					for _, n := range insp.Networks {
+						if n.Name == ctrlNet && n.IPv4Address != "" {
+							host = n.IPv4Address
+							break
+						}
+					}
+				}
+				if host == "" {
+					for _, n := range insp.Networks {
+						if n.IPv4Address != "" {
+							host = n.IPv4Address
+							break
+						}
+					}
+				}
+				if host == "" {
+					return fmt.Errorf("egress IP unavailable")
+				}
+			}
+			attemptTimeout := 2 * time.Second
+			if dl, ok := ctx.Deadline(); ok {
+				if rem := time.Until(dl); rem < attemptTimeout {
+					attemptTimeout = rem
+				}
+			}
+			dialCtx, cancel := context.WithTimeout(ctx, attemptTimeout)
+			defer cancel()
+			return CheckEgressTCP(dialCtx, host, []int{3128, 5000}, opts.DialEgress)
 		}},
 		{ComponentOrchestrator, orchSpec, func(ctx context.Context) error {
 			insp, err := inspectContainer(ctx, opts.Runner, opts.OrchestratorContainer)
@@ -424,7 +465,9 @@ func inspectContainer(ctx context.Context, r CommandRunner, name string) (Contai
 }
 func waitUntil(ctx context.Context, timeout, interval time.Duration, fn func(context.Context) error) error {
 	for deadline := time.Now().Add(timeout); ; {
-		err := fn(ctx)
+		callCtx, cancel := context.WithDeadline(ctx, deadline)
+		err := fn(callCtx)
+		cancel()
 		if err == nil || time.Now().After(deadline) {
 			return err
 		}

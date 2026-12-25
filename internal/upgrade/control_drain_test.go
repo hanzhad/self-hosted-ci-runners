@@ -206,6 +206,18 @@ func TestCheckEgressTCP(t *testing.T) {
 	if err := CheckEgressTCP(context.Background(), "ci-egress", []int{3128, 5000}, dialFail); !errors.Is(err, wantErr) {
 		t.Errorf("expected error wrapping %v, got: %v", wantErr, err)
 	}
+
+	var dialedFail3128 []string
+	dialFail3128 := func(ctx context.Context, network, address string) (net.Conn, error) {
+		dialedFail3128 = append(dialedFail3128, address)
+		return nil, wantErr
+	}
+	if err := CheckEgressTCP(context.Background(), "ci-egress", []int{3128, 5000}, dialFail3128); !errors.Is(err, wantErr) {
+		t.Errorf("expected error wrapping %v when port 3128 fails, got: %v", wantErr, err)
+	}
+	if strings.Join(dialedFail3128, ",") != "ci-egress:3128" {
+		t.Errorf("dialed on 3128 failure = %v, want [ci-egress:3128]", dialedFail3128)
+	}
 }
 
 func TestAcquireLockDoesNotUnlink(t *testing.T) {

@@ -479,3 +479,436 @@ func TestLegacyDaemonWithoutPausedAtCompletesDrain(t *testing.T) {
 		t.Errorf("expected POST /resume once after upgrade when !wasPaused, got %d", fc.resumeCalls)
 	}
 }
+
+func (m *mockRunner) hasRollbackStart(container string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	restored := false
+	for _, c := range m.calls {
+		if c.name != "docker" {
+			continue
+		}
+		if len(c.args) >= 3 && c.args[0] == "rename" && c.args[2] == container {
+			restored = true
+			continue
+		}
+		if restored && len(c.args) >= 2 && c.args[0] == "start" && c.args[1] == container {
+			return true
+		}
+	}
+	return false
+}
+
+func egressInspectWithNetworksJSON(imageID string, running bool, networks map[string]string) string {
+	type netEntry struct {
+		IPAddress string `json:"IPAddress"`
+	}
+	nets := make(map[string]netEntry, len(networks))
+	for name, ip := range networks {
+		nets[name] = netEntry{IPAddress: ip}
+	}
+	raw, _ := json.Marshal([]map[string]any{{
+		"Id":    "cid-egress",
+		"Name":  "/ci-egress",
+		"Image": imageID,
+		"Config": map[string]any{
+			"Image":      "ghcr.io/hanzhad/self-hosted-ci-runners/egress:v1.2.3",
+			"Cmd":        []string{},
+			"Entrypoint": []string{"/usr/local/bin/ci-egress"},
+			"User":       "65532:65532",
+			"Env":        []string{},
+			"Labels":     map[string]string{"com.docker.compose.project": "ci"},
+		},
+		"HostConfig": map[string]any{
+			"RestartPolicy": map[string]string{"Name": "unless-stopped"},
+		},
+		"Mounts": []any{},
+		"NetworkSettings": map[string]any{
+			"Networks": nets,
+		},
+		"State": map[string]bool{
+			"Running":    running,
+			"Restarting": false,
+		},
+	}})
+	return string(raw)
+}
+
+func TestEgressHealthHostModeDialsControlNetworkIP(t *testing.T) {
+	fc := newFakeControl(t, daemon.StatusSnapshot{
+		TS: time.Now().UTC().Add(time.Minute),
+	})
+	nets := map[string]string{
+		"ciegress0":       "172.29.0.2",
+		"ci-runners-ctrl": "172.28.0.5",
+	}
+	replaced := false
+	runner := &mockRunner{fn: func(ctx context.Context, name string, args ...string) ([]byte, []byte, error) {
+		if len(args) >= 1 && (args[0] == "create" || args[0] == "run") {
+			replaced = true
+			return []byte("cid-new\n"), nil, nil
+		}
+		if len(args) >= 2 && args[0] == "inspect" && args[1] == "ci-egress" {
+			img := "sha256:old-egress"
+			if replaced {
+				img = "sha256:new-egress"
+			}
+			return []byte(egressInspectWithNetworksJSON(img, true, nets)), nil, nil
+		}
+		if len(args) >= 2 && args[0] == "image" && args[1] == "inspect" {
+			return []byte("sha256:new-egress\n"), nil, nil
+		}
+		return nil, nil, nil
+	}}
+
+	var mu sync.Mutex
+	var dialed []string
+	dialOK := func(ctx context.Context, network, address string) (net.Conn, error) {
+		mu.Lock()
+		dialed = append(dialed, address)
+		mu.Unlock()
+		c1, c2 := net.Pipe()
+		_ = c2.Close()
+		return c1, nil
+	}
+
+	res := Run(context.Background(), Options{
+		Runner:          runner,
+		Control:         fc.client(),
+		DialEgress:      dialOK,
+		Components:      []Component{ComponentEgress},
+		ExplicitEgress:  true,
+		InContainer:     false,
+		EgressContainer: DefaultEgressContainer,
+		Version:         "v1.2.4",
+		HealthTimeout:   25 * time.Millisecond,
+		PollInterval:    5 * time.Millisecond,
+	})
+	if res.ExitCode != ExitOK {
+		t.Fatalf("ExitCode = %d, want %d (err=%v, rolledBack=%v)", res.ExitCode, ExitOK, res.Err, res.RolledBack)
+	}
+	if res.RolledBack {
+		t.Errorf("expected RolledBack=false")
+	}
+	for _, addr := range dialed {
+		if strings.HasPrefix(addr, "ci-egress:") {
+			t.Errorf("host mode must never dial service name %q", addr)
+		}
+	}
+	if !slices.Contains(dialed, "172.28.0.5:3128") {
+		t.Errorf("dialed = %v, want 172.28.0.5:3128", dialed)
+	}
+	if !slices.Contains(dialed, "172.28.0.5:5000") {
+		t.Errorf("dialed = %v, want 172.28.0.5:5000", dialed)
+	}
+}
+
+func TestEgressHealthContainerModeDialsServiceName(t *testing.T) {
+	fc := newFakeControl(t, daemon.StatusSnapshot{
+		TS: time.Now().UTC().Add(time.Minute),
+	})
+	nets := map[string]string{
+		"ciegress0":       "172.29.0.2",
+		"ci-runners-ctrl": "172.28.0.5",
+	}
+	replaced := false
+	runner := &mockRunner{fn: func(ctx context.Context, name string, args ...string) ([]byte, []byte, error) {
+		if len(args) >= 1 && (args[0] == "create" || args[0] == "run") {
+			replaced = true
+			return []byte("cid-new\n"), nil, nil
+		}
+		if len(args) >= 2 && args[0] == "inspect" && args[1] == "ci-egress" {
+			img := "sha256:old-egress"
+			if replaced {
+				img = "sha256:new-egress"
+			}
+			return []byte(egressInspectWithNetworksJSON(img, true, nets)), nil, nil
+		}
+		if len(args) >= 2 && args[0] == "image" && args[1] == "inspect" {
+			return []byte("sha256:new-egress\n"), nil, nil
+		}
+		return nil, nil, nil
+	}}
+
+	var mu sync.Mutex
+	var dialed []string
+	dialOK := func(ctx context.Context, network, address string) (net.Conn, error) {
+		mu.Lock()
+		dialed = append(dialed, address)
+		mu.Unlock()
+		c1, c2 := net.Pipe()
+		_ = c2.Close()
+		return c1, nil
+	}
+
+	res := Run(context.Background(), Options{
+		Runner:          runner,
+		Control:         fc.client(),
+		DialEgress:      dialOK,
+		Components:      []Component{ComponentEgress},
+		ExplicitEgress:  true,
+		InContainer:     true,
+		EgressContainer: DefaultEgressContainer,
+		Version:         "v1.2.4",
+		HealthTimeout:   25 * time.Millisecond,
+		PollInterval:    5 * time.Millisecond,
+	})
+	if res.ExitCode != ExitOK {
+		t.Fatalf("ExitCode = %d, want %d (err=%v, rolledBack=%v)", res.ExitCode, ExitOK, res.Err, res.RolledBack)
+	}
+	if !slices.Contains(dialed, "ci-egress:3128") {
+		t.Errorf("dialed = %v, want ci-egress:3128", dialed)
+	}
+	if !slices.Contains(dialed, "ci-egress:5000") {
+		t.Errorf("dialed = %v, want ci-egress:5000", dialed)
+	}
+}
+
+func TestEgressHealthHostModeNoIPRollsBack(t *testing.T) {
+	fc := newFakeControl(t, daemon.StatusSnapshot{
+		TS: time.Now().UTC().Add(time.Minute),
+	})
+	nets := map[string]string{
+		"ciegress0": "",
+	}
+	replaced := false
+	runner := &mockRunner{fn: func(ctx context.Context, name string, args ...string) ([]byte, []byte, error) {
+		if len(args) >= 1 && (args[0] == "create" || args[0] == "run") {
+			replaced = true
+			return []byte("cid-new\n"), nil, nil
+		}
+		if len(args) >= 2 && args[0] == "inspect" && args[1] == "ci-egress" {
+			img := "sha256:old-egress"
+			if replaced {
+				img = "sha256:new-egress"
+			}
+			return []byte(egressInspectWithNetworksJSON(img, true, nets)), nil, nil
+		}
+		if len(args) >= 2 && args[0] == "image" && args[1] == "inspect" {
+			return []byte("sha256:new-egress\n"), nil, nil
+		}
+		return nil, nil, nil
+	}}
+
+	var mu sync.Mutex
+	var dialed []string
+	dialOK := func(ctx context.Context, network, address string) (net.Conn, error) {
+		mu.Lock()
+		dialed = append(dialed, address)
+		mu.Unlock()
+		c1, c2 := net.Pipe()
+		_ = c2.Close()
+		return c1, nil
+	}
+
+	res := Run(context.Background(), Options{
+		Runner:          runner,
+		Control:         fc.client(),
+		DialEgress:      dialOK,
+		Components:      []Component{ComponentEgress},
+		ExplicitEgress:  true,
+		InContainer:     false,
+		EgressContainer: DefaultEgressContainer,
+		Version:         "v1.2.4",
+		HealthTimeout:   25 * time.Millisecond,
+		PollInterval:    5 * time.Millisecond,
+	})
+	if res.ExitCode != ExitFailed {
+		t.Errorf("ExitCode = %d, want %d", res.ExitCode, ExitFailed)
+	}
+	if !res.RolledBack {
+		t.Errorf("expected RolledBack=true when egress has no IP")
+	}
+	for _, addr := range dialed {
+		if strings.HasPrefix(addr, "ci-egress:") {
+			t.Errorf("host mode with no IP must not dial %q", addr)
+		}
+	}
+	if !runner.hasRollbackStart("ci-egress") {
+		t.Errorf("expected rollback docker start ci-egress")
+	}
+}
+
+func TestEgressHealthPortDownRollsBack(t *testing.T) {
+	for _, downPort := range []string{"3128", "5000"} {
+		t.Run("port_"+downPort+"_down", func(t *testing.T) {
+			fc := newFakeControl(t, daemon.StatusSnapshot{
+				TS: time.Now().UTC().Add(time.Minute),
+			})
+			nets := map[string]string{
+				"ciegress0":       "172.29.0.2",
+				"ci-runners-ctrl": "172.28.0.5",
+			}
+			replaced := false
+			runner := &mockRunner{fn: func(ctx context.Context, name string, args ...string) ([]byte, []byte, error) {
+				if len(args) >= 1 && (args[0] == "create" || args[0] == "run") {
+					replaced = true
+					return []byte("cid-new\n"), nil, nil
+				}
+				if len(args) >= 2 && args[0] == "inspect" && args[1] == "ci-egress" {
+					img := "sha256:old-egress"
+					if replaced {
+						img = "sha256:new-egress"
+					}
+					return []byte(egressInspectWithNetworksJSON(img, true, nets)), nil, nil
+				}
+				if len(args) >= 2 && args[0] == "image" && args[1] == "inspect" {
+					return []byte("sha256:new-egress\n"), nil, nil
+				}
+				return nil, nil, nil
+			}}
+
+			dial := func(ctx context.Context, network, address string) (net.Conn, error) {
+				if strings.HasSuffix(address, ":"+downPort) {
+					return nil, errors.New("connection refused")
+				}
+				c1, c2 := net.Pipe()
+				_ = c2.Close()
+				return c1, nil
+			}
+
+			res := Run(context.Background(), Options{
+				Runner:          runner,
+				Control:         fc.client(),
+				DialEgress:      dial,
+				Components:      []Component{ComponentEgress},
+				ExplicitEgress:  true,
+				InContainer:     false,
+				EgressContainer: DefaultEgressContainer,
+				Version:         "v1.2.4",
+				HealthTimeout:   25 * time.Millisecond,
+				PollInterval:    5 * time.Millisecond,
+			})
+			if res.ExitCode != ExitFailed {
+				t.Errorf("ExitCode = %d, want %d", res.ExitCode, ExitFailed)
+			}
+			if !res.RolledBack {
+				t.Errorf("expected RolledBack=true when port %s is down", downPort)
+			}
+			if !runner.hasRollbackStart("ci-egress") {
+				t.Errorf("expected rollback docker start ci-egress")
+			}
+		})
+	}
+}
+
+func TestEgressHealthImageMismatchRollsBack(t *testing.T) {
+	fc := newFakeControl(t, daemon.StatusSnapshot{
+		TS: time.Now().UTC().Add(time.Minute),
+	})
+	nets := map[string]string{
+		"ciegress0":       "172.29.0.2",
+		"ci-runners-ctrl": "172.28.0.5",
+	}
+	runner := &mockRunner{fn: func(ctx context.Context, name string, args ...string) ([]byte, []byte, error) {
+		if len(args) >= 2 && args[0] == "inspect" && args[1] == "ci-egress" {
+			return []byte(egressInspectWithNetworksJSON("sha256:old-egress", true, nets)), nil, nil
+		}
+		if len(args) >= 2 && args[0] == "image" && args[1] == "inspect" {
+			return []byte("sha256:new-egress\n"), nil, nil
+		}
+		return nil, nil, nil
+	}}
+
+	dialOK := func(ctx context.Context, network, address string) (net.Conn, error) {
+		c1, c2 := net.Pipe()
+		_ = c2.Close()
+		return c1, nil
+	}
+
+	res := Run(context.Background(), Options{
+		Runner:          runner,
+		Control:         fc.client(),
+		DialEgress:      dialOK,
+		Components:      []Component{ComponentEgress},
+		ExplicitEgress:  true,
+		InContainer:     false,
+		EgressContainer: DefaultEgressContainer,
+		Version:         "v1.2.4",
+		HealthTimeout:   25 * time.Millisecond,
+		PollInterval:    5 * time.Millisecond,
+	})
+	if res.ExitCode != ExitFailed {
+		t.Errorf("ExitCode = %d, want %d", res.ExitCode, ExitFailed)
+	}
+	if !res.RolledBack {
+		t.Errorf("expected RolledBack=true when egress image ID does not match pulled ID")
+	}
+	if !runner.hasRollbackStart("ci-egress") {
+		t.Errorf("expected rollback docker start ci-egress")
+	}
+}
+
+func TestEgressHealthAttemptCtxHasDeadline(t *testing.T) {
+	fc := newFakeControl(t, daemon.StatusSnapshot{
+		TS: time.Now().UTC().Add(time.Minute),
+	})
+	nets := map[string]string{
+		"ciegress0":       "172.29.0.2",
+		"ci-runners-ctrl": "172.28.0.5",
+	}
+	replaced := false
+	runner := &mockRunner{fn: func(ctx context.Context, name string, args ...string) ([]byte, []byte, error) {
+		if len(args) >= 1 && (args[0] == "create" || args[0] == "run") {
+			replaced = true
+			return []byte("cid-new\n"), nil, nil
+		}
+		if len(args) >= 2 && args[0] == "inspect" && args[1] == "ci-egress" {
+			img := "sha256:old-egress"
+			if replaced {
+				img = "sha256:new-egress"
+			}
+			return []byte(egressInspectWithNetworksJSON(img, true, nets)), nil, nil
+		}
+		if len(args) >= 2 && args[0] == "image" && args[1] == "inspect" {
+			return []byte("sha256:new-egress\n"), nil, nil
+		}
+		return nil, nil, nil
+	}}
+
+	healthTimeout := 100 * time.Millisecond
+	var mu sync.Mutex
+	var sawDial bool
+	var hasDeadline bool
+	var remaining time.Duration
+	dialOK := func(ctx context.Context, network, address string) (net.Conn, error) {
+		dl, ok := ctx.Deadline()
+		mu.Lock()
+		if !sawDial {
+			sawDial = true
+			hasDeadline = ok
+			if ok {
+				remaining = time.Until(dl)
+			}
+		}
+		mu.Unlock()
+		c1, c2 := net.Pipe()
+		_ = c2.Close()
+		return c1, nil
+	}
+
+	res := Run(context.Background(), Options{
+		Runner:          runner,
+		Control:         fc.client(),
+		DialEgress:      dialOK,
+		Components:      []Component{ComponentEgress},
+		ExplicitEgress:  true,
+		InContainer:     false,
+		EgressContainer: DefaultEgressContainer,
+		Version:         "v1.2.4",
+		HealthTimeout:   healthTimeout,
+		PollInterval:    5 * time.Millisecond,
+	})
+	if res.ExitCode != ExitOK {
+		t.Fatalf("ExitCode = %d, want %d (err=%v)", res.ExitCode, ExitOK, res.Err)
+	}
+	if !sawDial {
+		t.Fatal("expected DialEgress to be called")
+	}
+	if !hasDeadline {
+		t.Fatalf("expected DialEgress ctx to have a deadline")
+	}
+	if remaining > healthTimeout {
+		t.Errorf("DialEgress ctx deadline remaining %v exceeds HealthTimeout %v", remaining, healthTimeout)
+	}
+}
