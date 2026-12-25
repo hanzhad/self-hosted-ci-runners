@@ -47,7 +47,11 @@ func ParseContainerInspect(raw []byte) (ContainerSpec, error) {
 	}
 	r, cfg, hc := arr[0], arr[0].Config, arr[0].HostConfig
 	spec := ContainerSpec{ID: r.ID, Name: strings.TrimPrefix(r.Name, "/"), Image: r.Image, ConfigImage: cfg.Image, Entrypoint: cfg.Entrypoint, Cmd: cfg.Cmd, User: cfg.User, Env: cfg.Env, Labels: cfg.Labels, RestartPolicy: hc.RestartPolicy.Name, Privileged: hc.Privileged, ReadonlyRootfs: hc.ReadonlyRootfs, Init: hc.Init != nil && *hc.Init, PortBindings: hc.PortBindings, CapAdd: hc.CapAdd, CapDrop: hc.CapDrop, SecurityOpt: hc.SecurityOpt, GroupAdd: hc.GroupAdd, Tmpfs: hc.Tmpfs, ExtraHosts: hc.ExtraHosts, Mounts: r.Mounts, Running: r.State.Running, Restarting: r.State.Restarting}
-	if _, ps, err := net.SplitHostPort(parseFlagValue(cfg.Cmd, "--control-addr")); err == nil {
+	ctrlAddr := parseFlagValue(cfg.Cmd, "--addr")
+	if ctrlAddr == "" {
+		ctrlAddr = parseFlagValue(cfg.Cmd, "--control-addr")
+	}
+	if _, ps, err := net.SplitHostPort(ctrlAddr); err == nil {
 		spec.ControlPort, _ = strconv.Atoi(ps)
 	}
 	for _, n := range sortedKeys(r.NetworkSettings.Networks) {
@@ -160,7 +164,7 @@ func BuildHelperDockerArgs(spec HelperSpec) ([]string, error) {
 	for _, g := range spec.GroupAdd {
 		args = append(args, "--group-add", g)
 	}
-	return append(args, spec.Image, "_upgrade-helper", "--plan", spec.PlanJSON), nil
+	return append(args, "--entrypoint", "/usr/local/bin/ci-runners", spec.Image, "_upgrade-helper", "--plan", spec.PlanJSON), nil
 }
 func ControlHostHeader(port int) string { return "127.0.0.1:" + strconv.Itoa(port) }
 
