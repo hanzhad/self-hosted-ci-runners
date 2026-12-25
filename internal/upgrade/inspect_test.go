@@ -2,6 +2,7 @@ package upgrade
 
 import (
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"slices"
 	"strings"
@@ -326,5 +327,83 @@ func TestBuildHelperDockerArgs(t *testing.T) {
 	})
 	if _, err := BuildHelperDockerArgs(badSpec); err == nil {
 		t.Fatal("expected error when helper spec mounts /run/ci-runners")
+	}
+}
+
+func TestBuildHelperDockerArgsOverridesEntrypoint(t *testing.T) {
+	planB64 := base64.StdEncoding.EncodeToString([]byte(`{"version":"v1.6.1"}`))
+	spec := HelperSpec{
+		Name:     "ci-runners-upgrade-helper-ep",
+		Image:    "ghcr.io/hanzhad/self-hosted-ci-runners/orchestrator:v1.6.1",
+		User:     "65532:65532",
+		GroupAdd: []string{"999"},
+		Network:  "ci-stack_ci-runners-ctrl",
+		Mounts: []MountSpec{
+			{Type: "bind", Source: "/var/run/docker.sock", Destination: "/var/run/docker.sock", RW: true},
+			{Type: "bind", Source: "/var/lib/ci-runners", Destination: StateMountPath, RW: true},
+		},
+		PlanJSON: planB64,
+		Labels:   map[string]string{"ci-runners.upgrade-helper": "true"},
+	}
+
+	args, err := BuildHelperDockerArgs(spec)
+	if err != nil {
+		t.Fatalf("BuildHelperDockerArgs returned error: %v", err)
+	}
+	wantSuffix := []string{"--entrypoint", "/usr/local/bin/ci-runners", spec.Image, "_upgrade-helper", "--plan", planB64}
+	if len(args) < len(wantSuffix) || !slices.Equal(args[len(args)-len(wantSuffix):], wantSuffix) {
+		t.Fatalf("args suffix = %v, want %v (full args: %v)", args[max(0, len(args)-len(wantSuffix)):], wantSuffix, args)
+	}
+
+	badSpec := spec
+	badSpec.Mounts = append(slices.Clone(spec.Mounts), MountSpec{
+		Type:        "bind",
+		Source:      RuntimeMountPath,
+		Destination: RuntimeMountPath,
+		RW:          true,
+	})
+	if _, err := BuildHelperDockerArgs(badSpec); err == nil {
+		t.Fatal("expected error when helper spec mounts /run/ci-runners")
+	}
+}
+
+func TestParseContainerInspectAddrFlag(t *testing.T) {
+	cases := []struct {
+		name     string
+		cmd      []string
+		wantPort int
+	}{
+		{
+			name:     "addr separate flag",
+			cmd:      []string{"--", "/usr/local/bin/ci-runners", "daemon", "--addr", "0.0.0.0:47299"},
+			wantPort: 47299,
+		},
+		{
+			name:     "addr equals flag",
+			cmd:      []string{"daemon", "--addr=0.0.0.0:47299"},
+			wantPort: 47299,
+		},
+		{
+			name:     "control-addr fallback",
+			cmd:      []string{"daemon", "--control-addr", "0.0.0.0:47298"},
+			wantPort: 47298,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cmdJSON, err := json.Marshal(tc.cmd)
+			if err != nil {
+				t.Fatalf("marshal cmd: %v", err)
+			}
+			raw := `[{"Id":"cid-addr","Name":"/ci-runners","Image":"sha256:abc","Config":{"Cmd":` + string(cmdJSON) + `},"State":{"Running":true}}]`
+			spec, err := ParseContainerInspect([]byte(raw))
+			if err != nil {
+				t.Fatalf("ParseContainerInspect returned error: %v", err)
+			}
+			if spec.ControlPort != tc.wantPort {
+				t.Errorf("ControlPort = %d, want %d (cmd=%v)", spec.ControlPort, tc.wantPort, tc.cmd)
+			}
+		})
 	}
 }

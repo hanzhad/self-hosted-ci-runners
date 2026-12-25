@@ -419,3 +419,146 @@ func TestCLIUpgradeCrossPlatformForwardArgBuilders(t *testing.T) {
 		}
 	})
 }
+
+func TestCLIUpgradeDetachOverridesEntrypoint(t *testing.T) {
+	const oldImageID = "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+	const targetImage = "ghcr.io/hanzhad/self-hosted-ci-runners/orchestrator:v1.5.0"
+	const controlNet = "myproj_ci-runners-ctrl"
+	const hostStateDir = "/var/lib/ci-runners"
+
+	inspectRaw := []byte(`[
+		{
+			"Id": "orch-container-id",
+			"Name": "/ci-runners",
+			"Image": "` + oldImageID + `",
+			"Config": {
+				"Image": "ghcr.io/hanzhad/self-hosted-ci-runners/orchestrator:v1.0.0",
+				"User": "65532:65532",
+				"Entrypoint": ["/sbin/tini"],
+				"Cmd": ["--", "/usr/local/bin/ci-runners", "daemon", "--addr", "0.0.0.0:47291"],
+				"Labels": {"com.docker.compose.project": "myproj"}
+			},
+			"HostConfig": {
+				"GroupAdd": ["998"]
+			},
+			"Mounts": [
+				{"Type": "bind", "Source": "/run/ci-runners", "Destination": "/run/ci-runners", "RW": true},
+				{"Type": "bind", "Source": "` + hostStateDir + `", "Destination": "/var/lib/ci-runners", "RW": true}
+			],
+			"NetworkSettings": {
+				"Networks": {"` + controlNet + `": {"IPAddress": "172.20.0.2"}}
+			},
+			"State": {"Running": true, "Restarting": false}
+		}
+	]`)
+
+	fakeDocker := &fakeUpgradeDockerRunner{
+		fn: func(_ context.Context, _ string, args ...string) ([]byte, []byte, error) {
+			if len(args) >= 2 && args[0] == "inspect" && args[1] == "ci-runners" {
+				return inspectRaw, nil, nil
+			}
+			return []byte("helper-container-id\n"), nil, nil
+		},
+	}
+
+	deps := defaultCLIDeps()
+	deps.upgradeForwardGOOS = "linux"
+	deps.upgradeDocker = fakeDocker
+	deps.upgradeDockerGID = "998"
+	deps.upgradeVerifyTmpfs = func(string, uint32, uint32) error { return nil }
+
+	var stdout, stderr bytes.Buffer
+	code := runCLI([]string{"upgrade", "--detach", "--version", "v1.5.0"}, strings.NewReader(""), &stdout, &stderr, deps)
+	if code != 0 {
+		t.Fatalf("upgrade --detach exit = %d, want 0; stderr=%s", code, stderr.String())
+	}
+
+	var runCall []string
+	for _, call := range fakeDocker.calls {
+		if len(call) >= 2 && call[0] == "docker" && call[1] == "run" {
+			runCall = call
+			break
+		}
+	}
+	if len(runCall) == 0 {
+		t.Fatalf("expected docker run call, got calls: %v", fakeDocker.calls)
+	}
+	imgIdx := slices.Index(runCall, targetImage)
+	if imgIdx < 2 || runCall[imgIdx-2] != "--entrypoint" || runCall[imgIdx-1] != "/usr/local/bin/ci-runners" {
+		t.Fatalf("expected --entrypoint /usr/local/bin/ci-runners immediately before %s; got: %v", targetImage, runCall)
+	}
+}
+
+func TestCLIUpgradeDetachForwardsAllGroupAdd(t *testing.T) {
+	const oldImageID = "sha256:2222222222222222222222222222222222222222222222222222222222222222"
+	const controlNet = "myproj_ci-runners-ctrl"
+	const hostStateDir = "/var/lib/ci-runners"
+
+	inspectRaw := []byte(`[
+		{
+			"Id": "orch-container-id",
+			"Name": "/ci-runners",
+			"Image": "` + oldImageID + `",
+			"Config": {
+				"Image": "ghcr.io/hanzhad/self-hosted-ci-runners/orchestrator:v1.0.0",
+				"User": "65532:65532",
+				"Entrypoint": ["/sbin/tini"],
+				"Cmd": ["--", "/usr/local/bin/ci-runners", "daemon", "--addr", "0.0.0.0:47291"],
+				"Labels": {"com.docker.compose.project": "myproj"}
+			},
+			"HostConfig": {
+				"GroupAdd": ["983", "1001"]
+			},
+			"Mounts": [
+				{"Type": "bind", "Source": "/run/ci-runners", "Destination": "/run/ci-runners", "RW": true},
+				{"Type": "bind", "Source": "` + hostStateDir + `", "Destination": "/var/lib/ci-runners", "RW": true}
+			],
+			"NetworkSettings": {
+				"Networks": {"` + controlNet + `": {"IPAddress": "172.20.0.2"}}
+			},
+			"State": {"Running": true, "Restarting": false}
+		}
+	]`)
+
+	fakeDocker := &fakeUpgradeDockerRunner{
+		fn: func(_ context.Context, _ string, args ...string) ([]byte, []byte, error) {
+			if len(args) >= 2 && args[0] == "inspect" && args[1] == "ci-runners" {
+				return inspectRaw, nil, nil
+			}
+			return []byte("helper-container-id\n"), nil, nil
+		},
+	}
+
+	deps := defaultCLIDeps()
+	deps.upgradeForwardGOOS = "linux"
+	deps.upgradeDocker = fakeDocker
+	deps.upgradeDockerGID = ""
+	deps.upgradeVerifyTmpfs = func(string, uint32, uint32) error { return nil }
+
+	var stdout, stderr bytes.Buffer
+	code := runCLI([]string{"upgrade", "--detach", "--version", "v1.5.0"}, strings.NewReader(""), &stdout, &stderr, deps)
+	if code != 0 {
+		t.Fatalf("upgrade --detach exit = %d, want 0; stderr=%s", code, stderr.String())
+	}
+
+	var runCall []string
+	for _, call := range fakeDocker.calls {
+		if len(call) >= 2 && call[0] == "docker" && call[1] == "run" {
+			runCall = call
+			break
+		}
+	}
+	if len(runCall) == 0 {
+		t.Fatalf("expected docker run call, got calls: %v", fakeDocker.calls)
+	}
+	var gotGroups []string
+	for i := 0; i < len(runCall)-1; i++ {
+		if runCall[i] == "--group-add" {
+			gotGroups = append(gotGroups, runCall[i+1])
+		}
+	}
+	wantGroups := []string{"983", "1001"}
+	if !slices.Equal(gotGroups, wantGroups) {
+		t.Fatalf("--group-add values = %v, want %v (full args: %v)", gotGroups, wantGroups, runCall)
+	}
+}
