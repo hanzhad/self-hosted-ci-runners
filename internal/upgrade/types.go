@@ -79,6 +79,7 @@ type Options struct {
 	DialEgress                                     DialFunc
 	Components                                     []Component
 	ExplicitEgress, InContainer, AllowPATWipe      bool
+	SkipRuntimeTmpfsStat                           bool
 	NoRollback, DryRun, NoPrune                    bool
 	OrchestratorContainer, EgressContainer         string
 	DefaultRunnerImage, ConfigRunnerImage, Version string

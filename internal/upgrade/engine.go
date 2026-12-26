@@ -94,6 +94,9 @@ func (s ContainerSpec) FindMount(dest string) (MountSpec, bool) {
 	return MountSpec{}, false
 }
 func PreflightRuntimeMount(spec ContainerSpec, inContainer, allowPATWipe bool, verify VerifyTmpfsFunc) error {
+	return preflightRuntimeMount(spec, inContainer, allowPATWipe, false, verify)
+}
+func preflightRuntimeMount(spec ContainerSpec, inContainer, allowPATWipe, skipStat bool, verify VerifyTmpfsFunc) error {
 	mnt, ok := spec.FindMount(RuntimeMountPath)
 	if !ok {
 		return fmt.Errorf("missing %s mount", RuntimeMountPath)
@@ -104,8 +107,11 @@ func PreflightRuntimeMount(spec ContainerSpec, inContainer, allowPATWipe bool, v
 		}
 		return fmt.Errorf("%s uses anonymous tmpfs; run `sudo ci-runners setup --install-runtime-dir` or pass --allow-pat-wipe", RuntimeMountPath)
 	}
-	if mnt.Type != "bind" || verify == nil {
+	if mnt.Type != "bind" || (!skipStat && verify == nil) {
 		return fmt.Errorf("invalid runtime mount %q or nil verifier", mnt.Type)
+	}
+	if skipStat {
+		return nil
 	}
 	if err := verify(map[bool]string{true: RuntimeMountPath, false: mnt.Source}[inContainer], RuntimeUID, RuntimeGID); err != nil {
 		return fmt.Errorf("verify runtime tmpfs: %w", err)
@@ -266,7 +272,7 @@ func Run(ctx context.Context, opts Options) Result {
 		if orchSpec, err = inspectContainer(ctx, opts.Runner, opts.OrchestratorContainer); err != nil {
 			return fail(ExitFailed, fmt.Errorf("inspect orchestrator: %w", err))
 		}
-		if err = PreflightRuntimeMount(orchSpec, opts.InContainer, opts.AllowPATWipe, opts.VerifyTmpfs); err != nil {
+		if err = preflightRuntimeMount(orchSpec, opts.InContainer, opts.AllowPATWipe, opts.SkipRuntimeTmpfsStat, opts.VerifyTmpfs); err != nil {
 			return fail(ExitFailed, err)
 		}
 	} else if active[ComponentRunner] {

@@ -303,6 +303,9 @@ func TestCLIUpgradeHelperHiddenAndPlanParsing(t *testing.T) {
 		if !gotOpts.InContainer {
 			t.Fatal("InContainer = false, want true for _upgrade-helper")
 		}
+		if !gotOpts.SkipRuntimeTmpfsStat {
+			t.Fatal("SkipRuntimeTmpfsStat = false, want true for _upgrade-helper")
+		}
 		if gotOpts.Version != "v2.0.0" || !gotOpts.NoRollback {
 			t.Fatalf("unexpected opts: %+v", gotOpts)
 		}

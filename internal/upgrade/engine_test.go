@@ -912,3 +912,162 @@ func TestEgressHealthAttemptCtxHasDeadline(t *testing.T) {
 		t.Errorf("DialEgress ctx deadline remaining %v exceeds HealthTimeout %v", remaining, healthTimeout)
 	}
 }
+
+func TestRunSkipRuntimeTmpfsStatStillEnforcesBindMount(t *testing.T) {
+	overlayErr := func(called *bool) VerifyTmpfsFunc {
+		return func(path string, uid, gid uint32) error {
+			*called = true
+			return fmt.Errorf("%w: unexpected filesystem magic 0x794c7630 on %s", auth.ErrNotTmpfs, path)
+		}
+	}
+
+	t.Run("bind mount skips local VerifyTmpfs and succeeds", func(t *testing.T) {
+		fc := newFakeControl(t, daemon.StatusSnapshot{
+			TS: time.Now().UTC().Add(2 * time.Second),
+		})
+		replaced := false
+		runner := &mockRunner{fn: func(ctx context.Context, name string, args ...string) ([]byte, []byte, error) {
+			if len(args) >= 2 && args[0] == "run" {
+				replaced = true
+				return []byte("cid-new\n"), nil, nil
+			}
+			if len(args) >= 2 && args[0] == "inspect" && args[1] == "ci-runners" {
+				img := "sha256:old-orch"
+				if replaced {
+					img = "sha256:new-orch"
+				}
+				return []byte(orchInspectJSON(img, "bind")), nil, nil
+			}
+			if len(args) >= 2 && args[0] == "image" && args[1] == "inspect" {
+				return []byte("sha256:new-orch\n"), nil, nil
+			}
+			return nil, nil, nil
+		}}
+
+		verifyCalled := false
+		res := Run(context.Background(), Options{
+			Runner:                runner,
+			Control:               fc.client(),
+			VerifyTmpfs:           overlayErr(&verifyCalled),
+			InContainer:           true,
+			SkipRuntimeTmpfsStat:  true,
+			Components:            []Component{ComponentOrchestrator},
+			OrchestratorContainer: DefaultOrchestratorContainer,
+			Version:               "v1.2.4",
+			DrainTimeout:          200 * time.Millisecond,
+			HealthTimeout:         100 * time.Millisecond,
+			PollInterval:          5 * time.Millisecond,
+		})
+		if verifyCalled {
+			t.Fatal("VerifyTmpfs must not be called when SkipRuntimeTmpfsStat=true on a bind mount")
+		}
+		if res.ExitCode != ExitOK {
+			t.Fatalf("ExitCode = %d, want %d (err=%v)", res.ExitCode, ExitOK, res.Err)
+		}
+	})
+
+	t.Run("anonymous tmpfs without AllowPATWipe fails", func(t *testing.T) {
+		fc := newFakeControl(t, daemon.StatusSnapshot{TS: time.Now().UTC()})
+		runner := &mockRunner{fn: func(ctx context.Context, name string, args ...string) ([]byte, []byte, error) {
+			if len(args) >= 2 && args[0] == "inspect" && args[1] == "ci-runners" {
+				return []byte(orchInspectJSON("sha256:old-orch", "tmpfs")), nil, nil
+			}
+			return nil, nil, nil
+		}}
+
+		verifyCalled := false
+		res := Run(context.Background(), Options{
+			Runner:                runner,
+			Control:               fc.client(),
+			VerifyTmpfs:           overlayErr(&verifyCalled),
+			InContainer:           true,
+			SkipRuntimeTmpfsStat:  true,
+			AllowPATWipe:          false,
+			Components:            []Component{ComponentOrchestrator},
+			OrchestratorContainer: DefaultOrchestratorContainer,
+			Version:               "v1.2.4",
+		})
+		if res.ExitCode != ExitFailed {
+			t.Fatalf("ExitCode = %d, want %d for anonymous tmpfs without AllowPATWipe", res.ExitCode, ExitFailed)
+		}
+		if verifyCalled {
+			t.Error("VerifyTmpfs must not be called for anonymous tmpfs")
+		}
+		if fc.pauseCalls != 0 {
+			t.Errorf("pauseCalls = %d, want 0", fc.pauseCalls)
+		}
+	})
+
+	t.Run("missing /run/ci-runners mount fails", func(t *testing.T) {
+		fc := newFakeControl(t, daemon.StatusSnapshot{TS: time.Now().UTC()})
+		noMountJSON := strings.Replace(
+			orchInspectJSON("sha256:old-orch", "bind"),
+			`{"Type": "bind", "Source": "/run/ci-runners", "Destination": "/run/ci-runners", "RW": true}`,
+			"",
+			1,
+		)
+		runner := &mockRunner{fn: func(ctx context.Context, name string, args ...string) ([]byte, []byte, error) {
+			if len(args) >= 2 && args[0] == "inspect" && args[1] == "ci-runners" {
+				return []byte(noMountJSON), nil, nil
+			}
+			return nil, nil, nil
+		}}
+
+		verifyCalled := false
+		res := Run(context.Background(), Options{
+			Runner:                runner,
+			Control:               fc.client(),
+			VerifyTmpfs:           overlayErr(&verifyCalled),
+			InContainer:           true,
+			SkipRuntimeTmpfsStat:  true,
+			AllowPATWipe:          false,
+			Components:            []Component{ComponentOrchestrator},
+			OrchestratorContainer: DefaultOrchestratorContainer,
+			Version:               "v1.2.4",
+		})
+		if res.ExitCode != ExitFailed {
+			t.Fatalf("ExitCode = %d, want %d for missing /run/ci-runners mount", res.ExitCode, ExitFailed)
+		}
+		if verifyCalled {
+			t.Error("VerifyTmpfs must not be called when /run/ci-runners mount is missing")
+		}
+		if fc.pauseCalls != 0 {
+			t.Errorf("pauseCalls = %d, want 0", fc.pauseCalls)
+		}
+	})
+}
+
+func TestRunDefaultDoesNotSkipRuntimeTmpfsStat(t *testing.T) {
+	fc := newFakeControl(t, daemon.StatusSnapshot{
+		TS: time.Now().UTC().Add(2 * time.Second),
+	})
+	runner := &mockRunner{fn: func(ctx context.Context, name string, args ...string) ([]byte, []byte, error) {
+		if len(args) >= 2 && args[0] == "inspect" && args[1] == "ci-runners" {
+			return []byte(orchInspectJSON("sha256:old-orch", "bind")), nil, nil
+		}
+		return nil, nil, nil
+	}}
+
+	verifyCalled := false
+	res := Run(context.Background(), Options{
+		Runner:  runner,
+		Control: fc.client(),
+		VerifyTmpfs: func(path string, uid, gid uint32) error {
+			verifyCalled = true
+			return fmt.Errorf("%w: unexpected filesystem magic 0x794c7630 on %s", auth.ErrNotTmpfs, path)
+		},
+		InContainer:           true,
+		Components:            []Component{ComponentOrchestrator},
+		OrchestratorContainer: DefaultOrchestratorContainer,
+		Version:               "v1.2.4",
+	})
+	if !verifyCalled {
+		t.Fatal("VerifyTmpfs must be called when SkipRuntimeTmpfsStat is false (default)")
+	}
+	if res.ExitCode != ExitFailed {
+		t.Fatalf("ExitCode = %d, want %d when VerifyTmpfs fails", res.ExitCode, ExitFailed)
+	}
+	if fc.pauseCalls != 0 {
+		t.Errorf("pauseCalls = %d, want 0", fc.pauseCalls)
+	}
+}
