@@ -257,6 +257,7 @@ func runUpgradeHelperCmd(args []string, stdout, stderr io.Writer, deps cliDeps) 
 		Components:            plan.Components,
 		ExplicitEgress:        plan.ExplicitEgress,
 		InContainer:           true,
+		SkipRuntimeTmpfsStat:  true,
 		AllowPATWipe:          plan.AllowPATWipe,
 		NoRollback:            plan.NoRollback,
 		DryRun:                plan.DryRun,
