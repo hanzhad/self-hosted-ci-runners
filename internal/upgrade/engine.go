@@ -281,6 +281,7 @@ func Run(ctx context.Context, opts Options) Result {
 		}
 	}
 	targets, pulledIDs := map[Component]string{ComponentEgress: ApplyVersion(egressSpec.ConfigImage, opts.Version), ComponentOrchestrator: ApplyVersion(orchSpec.ConfigImage, opts.Version)}, map[Component]string{}
+	runnerSource := ""
 	if active[ComponentRunner] {
 		env := map[string]string{}
 		for _, kv := range orchSpec.Env {
@@ -288,6 +289,7 @@ func Run(ctx context.Context, opts Options) Result {
 			env[k] = v
 		}
 		r := ResolveRunnerImage(orchSpec.Cmd, opts.ConfigRunnerImage, env, opts.DefaultRunnerImage, opts.Version)
+		runnerSource = r.Source
 		res.Warnings, targets[ComponentRunner] = append(res.Warnings, r.Warnings...), r.Image
 		if opts.Version != "" && (r.Source == "default" || r.Source == "env") {
 			targets[ComponentRunner] = ApplyVersion(r.Image, opts.Version)
@@ -388,7 +390,7 @@ func Run(ctx context.Context, opts Options) Result {
 			defer cancel()
 			return CheckEgressTCP(dialCtx, host, []int{3128, 5000}, opts.DialEgress)
 		}},
-		{ComponentOrchestrator, orchSpec, func(ctx context.Context) error {
+		{ComponentOrchestrator, recreateOrchestratorSpec(orchSpec, active[ComponentRunner], runnerSource, targets[ComponentRunner], targets[ComponentOrchestrator], opts.Version), func(ctx context.Context) error {
 			insp, err := inspectContainer(ctx, opts.Runner, opts.OrchestratorContainer)
 			if err != nil || (pulledIDs[ComponentOrchestrator] != "" && insp.Image != pulledIDs[ComponentOrchestrator]) {
 				return fmt.Errorf("image mismatch or inspect err: %v", err)
@@ -415,6 +417,24 @@ func Run(ctx context.Context, opts Options) Result {
 		pruneSupersededImages(ctx, opts, order, active, targets, pulledIDs, &res)
 	}
 	return res
+}
+func recreateOrchestratorSpec(spec ContainerSpec, runnerActive bool, runnerSource, runnerTarget, orchTarget, version string) ContainerSpec {
+	updateRunner := runnerActive && runnerTarget != "" && (runnerSource == "env" || runnerSource == "default")
+	env := slices.Clone(spec.Env)
+	sawRunner := false
+	for i, kv := range env {
+		if updateRunner && strings.HasPrefix(kv, "CI_RUNNER_IMAGE=") {
+			env[i] = "CI_RUNNER_IMAGE=" + runnerTarget
+			sawRunner = true
+		} else if orchTarget != "" && strings.HasPrefix(kv, "CI_ORCHESTRATOR_IMAGE=") {
+			env[i] = "CI_ORCHESTRATOR_IMAGE=" + orchTarget
+		}
+	}
+	if updateRunner && !sawRunner && runnerSource == "default" && version != "" {
+		env = append(env, "CI_RUNNER_IMAGE="+runnerTarget)
+	}
+	spec.Env = env
+	return spec
 }
 func wrapDockerErr(err error, stderr []byte) error {
 	if msg := strings.TrimSpace(string(stderr)); msg != "" {
