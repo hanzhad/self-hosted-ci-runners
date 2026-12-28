@@ -163,7 +163,9 @@ func isProxyEnvKey(key string) bool {
 
 // RunnerEnv builds the environment slice for Runner.Listener.
 // It strips JITCONFIG, exports CI_RUNNERS_EGRESS_MODE, sets AGENT_TOOLSDIRECTORY
-// and XDG_CACHE_HOME, and omits all proxy variables in direct mode.
+// and XDG_CACHE_HOME, sets PLAYWRIGHT_SKIP_BROWSER_GC=1 to prevent Playwright
+// from deleting sibling pods' browsers in the shared XDG_CACHE_HOME cache, and
+// omits all proxy variables in direct mode.
 func RunnerEnv(cfg PodConfig, baseEnv []string) []string {
 	runnerHome := cfg.RunnerHome
 	if runnerHome == "" {
@@ -174,7 +176,7 @@ func RunnerEnv(cfg PodConfig, baseEnv []string) []string {
 		toolcacheDir = DefaultToolcacheDir
 	}
 
-	env := make([]string, 0, len(baseEnv)+14)
+	env := make([]string, 0, len(baseEnv)+15)
 	for _, kv := range baseEnv {
 		key, _, ok := strings.Cut(kv, "=")
 		if !ok {
@@ -184,6 +186,7 @@ func RunnerEnv(cfg PodConfig, baseEnv []string) []string {
 			key == "CI_RUNNERS_EGRESS_MODE" ||
 			key == "AGENT_TOOLSDIRECTORY" ||
 			key == "XDG_CACHE_HOME" ||
+			key == "PLAYWRIGHT_SKIP_BROWSER_GC" ||
 			isProxyEnvKey(key) {
 			continue
 		}
@@ -196,6 +199,7 @@ func RunnerEnv(cfg PodConfig, baseEnv []string) []string {
 		"CI_RUNNERS_EGRESS_MODE="+cfg.effectiveEgressMode(),
 		"AGENT_TOOLSDIRECTORY="+toolcacheDir,
 		"XDG_CACHE_HOME="+path.Join(runnerHome, ".cache"),
+		"PLAYWRIGHT_SKIP_BROWSER_GC=1",
 	)
 	env = append(env, ProxyEnv(cfg)...)
 	return env
