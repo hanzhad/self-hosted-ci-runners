@@ -555,16 +555,17 @@ func (p *Planner) PlanTick(in TickInput) TickPlan {
 		return "", true
 	}
 
-	admitSpawn := func(item EligibleJob, slotClass, jobClass config.SlotClass, spec config.SlotSpec) {
+	admitSpawn := func(item EligibleJob, slotClass, jobClass config.SlotClass, admissionSpec, containerSpec config.SlotSpec) {
 		runnerName := p.makeRunnerName(in.Config.HostTag, item.Repo)
+		// Keep containerSpec.MemoryMiB at the full class limit to prevent cross-job OOM under label-based dispatch.
 		plan.Spawns = append(plan.Spawns, SpawnAction{
 			Repo:       item.Repo,
 			JobID:      item.Job.ID,
 			RunnerName: runnerName,
 			SlotClass:  slotClass,
 			JobClass:   jobClass,
-			CPUs:       spec.CPUs,
-			MemoryMiB:  spec.MemoryMiB,
+			CPUs:       containerSpec.CPUs,
+			MemoryMiB:  containerSpec.MemoryMiB,
 			JobLabels:  slices.Clone(item.Job.Labels),
 		})
 		p.State.Issued[item.Job.ID] = IssuedEntry{
@@ -574,12 +575,12 @@ func (p *Planner) PlanTick(in TickInput) TickPlan {
 		}
 		plan.SlotUsage[slotClass]++
 		activeCount++
-		activeMemMiB += spec.MemoryMiB
-		activeCPUs += spec.CPUs
+		activeMemMiB += admissionSpec.MemoryMiB
+		activeCPUs += admissionSpec.CPUs
 		plan.CommittedMemoryMiB = activeMemMiB
 		plan.CommittedCPUs = activeCPUs
 		if memAvail != nil {
-			*memAvail -= spec.MemoryMiB
+			*memAvail -= admissionSpec.MemoryMiB
 		}
 	}
 
@@ -698,7 +699,7 @@ func (p *Planner) PlanTick(in TickInput) TickPlan {
 				// Step over mega if memory is insufficient even on an empty host.
 				continue
 			}
-			admitSpawn(item, config.SlotMega, config.SlotMega, in.Config.Slots.Mega)
+			admitSpawn(item, config.SlotMega, config.SlotMega, in.Config.Slots.Mega, in.Config.Slots.Mega)
 
 		case config.SlotBig:
 			if plan.Draining != nil {
@@ -728,7 +729,7 @@ func (p *Planner) PlanTick(in TickInput) TickPlan {
 				}
 				continue
 			}
-			admitSpawn(item, config.SlotBig, config.SlotBig, in.Config.Slots.Big)
+			admitSpawn(item, config.SlotBig, config.SlotBig, in.Config.Slots.Big, in.Config.Slots.Big)
 
 		case config.SlotLittle:
 			effectiveSpec := effectiveSlotSpec(item, in.Config.Slots.Little)
@@ -740,7 +741,7 @@ func (p *Planner) PlanTick(in TickInput) TickPlan {
 					summary, ok := in.Profiles.Lookup(item.Repo, item.Job.Name, in.RunHeadSHAs[item.Job.RunID])
 					if ok && summary.P95DurationSeconds > 0 && summary.P95DurationSeconds <= backfillWindowSec {
 						if _, ok := canAdmitResources(effectiveSpec); ok {
-							admitSpawn(item, config.SlotLittle, config.SlotLittle, effectiveSpec)
+							admitSpawn(item, config.SlotLittle, config.SlotLittle, effectiveSpec, in.Config.Slots.Little)
 						}
 					}
 				}
@@ -758,7 +759,7 @@ func (p *Planner) PlanTick(in TickInput) TickPlan {
 					}
 					continue
 				}
-				admitSpawn(item, config.SlotLittle, config.SlotLittle, effectiveSpec)
+				admitSpawn(item, config.SlotLittle, config.SlotLittle, effectiveSpec, in.Config.Slots.Little)
 				continue
 			}
 
@@ -772,7 +773,7 @@ func (p *Planner) PlanTick(in TickInput) TickPlan {
 						}
 						continue
 					}
-					admitSpawn(item, config.SlotBig, config.SlotLittle, effectiveSpec)
+					admitSpawn(item, config.SlotBig, config.SlotLittle, effectiveSpec, in.Config.Slots.Little)
 					continue
 				}
 			}

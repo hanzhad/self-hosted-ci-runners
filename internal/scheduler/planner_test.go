@@ -2201,9 +2201,223 @@ func TestP95MemorySizing(t *testing.T) {
 			if len(plan.Spawns) != 1 {
 				t.Fatalf("expected 1 spawn, got %+v", plan.Spawns)
 			}
-			if plan.Spawns[0].MemoryMiB != tc.wantMemMiB {
-				t.Fatalf("MemoryMiB = %d, want %d", plan.Spawns[0].MemoryMiB, tc.wantMemMiB)
+			if plan.CommittedMemoryMiB != tc.wantMemMiB {
+				t.Errorf("CommittedMemoryMiB = %d, want %d", plan.CommittedMemoryMiB, tc.wantMemMiB)
+			}
+			if plan.Spawns[0].MemoryMiB != cfg.Slots.Little.MemoryMiB {
+				t.Errorf("SpawnAction.MemoryMiB = %d, want full slot limit %d", plan.Spawns[0].MemoryMiB, cfg.Slots.Little.MemoryMiB)
 			}
 		})
 	}
+}
+
+func TestProfiledLittleKeepsFullSlotCgroupLimit(t *testing.T) {
+	t0 := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+
+	t.Run("backfill during drain charges profiled estimate and spawns with full slot limit", func(t *testing.T) {
+		cfg := testConfig()
+		cfg.Slots.Mega.Count = 1
+		cfg.Slots.Mega.MemoryMiB = 16384
+		cfg.Slots.Big.Count = 2
+		cfg.Slots.Big.MemoryMiB = 8192
+		cfg.Slots.Little.Count = 1
+		cfg.Slots.Little.MemoryMiB = 4096
+		cfg.MemoryFloorMiB = 2048
+		cfg.ProfileMemoryHeadroom = 1.25
+		cfg.ProfileMinMemoryMiB = 512
+
+		store := profiles.NewStore("", 0)
+		store.Record("org/alpha", "build", "sha-a", 4096, 300*time.Second, t0)
+		store.Record("org/alpha", "lint", "sha-b", 1024, 120*time.Second, t0)
+
+		activeBig := PodState{
+			Name:        "big-1",
+			RunnerName:  "big-1",
+			Repo:        "org/alpha",
+			JobID:       50,
+			JobName:     "build",
+			WorkflowSHA: "sha-a",
+			SlotClass:   config.SlotBig,
+			JobClass:    config.SlotBig,
+			CreatedAt:   t0.Add(-60 * time.Second),
+		}
+		megaJob := forge.WorkflowJob{ID: 100, RunID: 200, Name: "release", Status: "queued", Labels: []string{"self-hosted", "Linux", "mega"}, CreatedAt: t0}
+		littleJob := forge.WorkflowJob{ID: 101, RunID: 201, Name: "lint", Status: "queued", Labels: []string{"self-hosted", "Linux", "little"}, CreatedAt: t0.Add(time.Second)}
+
+		p := NewPlanner(WithIDGenerator(seqIDGen()))
+		plan := p.PlanTick(TickInput{
+			Now:           t0,
+			Config:        cfg,
+			MemoryAvailMB: intPtr(20000),
+			ActivePods:    []PodState{activeBig},
+			Profiles:      store,
+			RunHeadSHAs:   map[int64]string{200: "sha-m", 201: "sha-b"},
+			RepoSnapshots: map[string]RepoSnapshot{
+				"org/alpha": {PollOK: true, QueuedJobs: []forge.WorkflowJob{megaJob, littleJob}},
+			},
+		})
+
+		if plan.Draining == nil {
+			t.Fatalf("expected active drain barrier, got nil")
+		}
+		if len(plan.Spawns) != 1 || plan.Spawns[0].JobID != 101 || plan.Spawns[0].SlotClass != config.SlotLittle {
+			t.Fatalf("expected 1 little backfill spawn for job 101, got %+v", plan.Spawns)
+		}
+		if plan.CommittedMemoryMiB != 9472 {
+			t.Errorf("CommittedMemoryMiB = %d, want 9472 (8192 activeBig + 1280 profiledLittle)", plan.CommittedMemoryMiB)
+		}
+		if plan.Spawns[0].MemoryMiB != cfg.Slots.Little.MemoryMiB {
+			t.Errorf("SpawnAction.MemoryMiB = %d, want full slot limit %d", plan.Spawns[0].MemoryMiB, cfg.Slots.Little.MemoryMiB)
+		}
+	})
+
+	t.Run("big steals profiled little charges profiled estimate and spawns with full slot limit", func(t *testing.T) {
+		cfg := testConfig()
+		cfg.Slots.Little.Count = 0
+		cfg.Slots.Little.MemoryMiB = 4096
+		cfg.Slots.Big.Count = 1
+		cfg.Slots.Big.MemoryMiB = 8192
+		cfg.ProfileMemoryHeadroom = 1.25
+		cfg.ProfileMinMemoryMiB = 512
+
+		store := profiles.NewStore("", 0)
+		store.Record("org/alpha", "lint", "sha-1", 1024, 60*time.Second, t0)
+
+		littleJob := forge.WorkflowJob{
+			ID:        201,
+			RunID:     301,
+			Name:      "lint",
+			Status:    "queued",
+			Labels:    []string{"self-hosted", "Linux", "little"},
+			CreatedAt: t0,
+		}
+
+		p := NewPlanner(WithIDGenerator(seqIDGen()))
+		plan := p.PlanTick(TickInput{
+			Now:           t0,
+			Config:        cfg,
+			MemoryAvailMB: intPtr(65536),
+			Profiles:      store,
+			RunHeadSHAs:   map[int64]string{301: "sha-1"},
+			RepoSnapshots: map[string]RepoSnapshot{
+				"org/alpha": {PollOK: true, QueuedJobs: []forge.WorkflowJob{littleJob}},
+			},
+		})
+
+		if len(plan.Spawns) != 1 {
+			t.Fatalf("expected 1 spawn, got %+v", plan.Spawns)
+		}
+		sp := plan.Spawns[0]
+		if sp.SlotClass != config.SlotBig || sp.JobClass != config.SlotLittle {
+			t.Fatalf("expected big stealing little, got slot=%s job=%s", sp.SlotClass, sp.JobClass)
+		}
+		if plan.CommittedMemoryMiB != 1280 {
+			t.Errorf("CommittedMemoryMiB = %d, want 1280", plan.CommittedMemoryMiB)
+		}
+		if sp.MemoryMiB != cfg.Slots.Little.MemoryMiB {
+			t.Errorf("SpawnAction.MemoryMiB = %d, want full slot limit %d", sp.MemoryMiB, cfg.Slots.Little.MemoryMiB)
+		}
+	})
+
+	t.Run("multiple profiled little jobs pack into PoolMemoryMiB with full slot limits", func(t *testing.T) {
+		cfg := testConfig()
+		cfg.Slots.Little.Count = 2
+		cfg.Slots.Little.MemoryMiB = 4096
+		cfg.PoolMemoryMiB = 3072
+		cfg.PoolCPUs = 8
+		cfg.ProfileMemoryHeadroom = 1.25
+		cfg.ProfileMinMemoryMiB = 512
+
+		store := profiles.NewStore("", 0)
+		store.Record("org/alpha", "lint-a", "sha-1", 1000, 60*time.Second, t0)
+		store.Record("org/alpha", "lint-b", "sha-2", 1000, 60*time.Second, t0)
+
+		jobs := []forge.WorkflowJob{
+			{ID: 301, RunID: 401, Name: "lint-a", Status: "queued", Labels: []string{"self-hosted", "Linux", "little"}, CreatedAt: t0},
+			{ID: 302, RunID: 402, Name: "lint-b", Status: "queued", Labels: []string{"self-hosted", "Linux", "little"}, CreatedAt: t0.Add(time.Second)},
+		}
+
+		p := NewPlanner(WithIDGenerator(seqIDGen()))
+		plan := p.PlanTick(TickInput{
+			Now:           t0,
+			Config:        cfg,
+			MemoryAvailMB: intPtr(65536),
+			Profiles:      store,
+			RunHeadSHAs:   map[int64]string{401: "sha-1", 402: "sha-2"},
+			RepoSnapshots: map[string]RepoSnapshot{
+				"org/alpha": {PollOK: true, QueuedJobs: jobs},
+			},
+		})
+
+		if len(plan.Spawns) != 2 {
+			t.Fatalf("expected 2 packed little spawns, got %d: %+v", len(plan.Spawns), plan.Spawns)
+		}
+		if plan.CommittedMemoryMiB != 2500 {
+			t.Errorf("CommittedMemoryMiB = %d, want 2500 (1250 + 1250)", plan.CommittedMemoryMiB)
+		}
+		for _, sp := range plan.Spawns {
+			if sp.MemoryMiB != cfg.Slots.Little.MemoryMiB {
+				t.Errorf("job %d SpawnAction.MemoryMiB = %d, want full slot limit %d", sp.JobID, sp.MemoryMiB, cfg.Slots.Little.MemoryMiB)
+			}
+		}
+	})
+
+	t.Run("big and mega spawns keep full class MemoryMiB for admission and spawn", func(t *testing.T) {
+		for _, tc := range []struct {
+			name        string
+			label       string
+			wantClass   config.SlotClass
+			wantMemMiB  int
+		}{
+			{name: "big", label: "big", wantClass: config.SlotBig, wantMemMiB: 8192},
+			{name: "mega", label: "mega", wantClass: config.SlotMega, wantMemMiB: 16384},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				cfg := testConfig()
+				cfg.Slots.Big.Count = 1
+				cfg.Slots.Big.MemoryMiB = 8192
+				cfg.Slots.Mega.Count = 1
+				cfg.Slots.Mega.MemoryMiB = 16384
+				cfg.ProfileMemoryHeadroom = 1.25
+				cfg.ProfileMinMemoryMiB = 512
+
+				store := profiles.NewStore("", 0)
+				store.Record("org/alpha", "heavy", "sha-1", 1000, 60*time.Second, t0)
+
+				job := forge.WorkflowJob{
+					ID:        401,
+					RunID:     501,
+					Name:      "heavy",
+					Status:    "queued",
+					Labels:    []string{"self-hosted", "Linux", tc.label},
+					CreatedAt: t0,
+				}
+
+				p := NewPlanner(WithIDGenerator(seqIDGen()))
+				plan := p.PlanTick(TickInput{
+					Now:           t0,
+					Config:        cfg,
+					MemoryAvailMB: intPtr(65536),
+					Profiles:      store,
+					RunHeadSHAs:   map[int64]string{501: "sha-1"},
+					RepoSnapshots: map[string]RepoSnapshot{
+						"org/alpha": {PollOK: true, QueuedJobs: []forge.WorkflowJob{job}},
+					},
+				})
+
+				if len(plan.Spawns) != 1 {
+					t.Fatalf("expected 1 spawn, got %+v", plan.Spawns)
+				}
+				if plan.Spawns[0].SlotClass != tc.wantClass {
+					t.Fatalf("SlotClass = %s, want %s", plan.Spawns[0].SlotClass, tc.wantClass)
+				}
+				if plan.CommittedMemoryMiB != tc.wantMemMiB {
+					t.Errorf("CommittedMemoryMiB = %d, want %d", plan.CommittedMemoryMiB, tc.wantMemMiB)
+				}
+				if plan.Spawns[0].MemoryMiB != tc.wantMemMiB {
+					t.Errorf("SpawnAction.MemoryMiB = %d, want %d", plan.Spawns[0].MemoryMiB, tc.wantMemMiB)
+				}
+			})
+		}
+	})
 }
