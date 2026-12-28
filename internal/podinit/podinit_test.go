@@ -740,6 +740,7 @@ func TestRunnerEnvCacheVarsAndZeroFallbacks(t *testing.T) {
 		"PATH=/usr/local/bin:/usr/bin",
 		"AGENT_TOOLSDIRECTORY=/stale/toolcache",
 		"XDG_CACHE_HOME=/stale/xdg",
+		"PLAYWRIGHT_SKIP_BROWSER_GC=0",
 	}
 
 	envMap := func(kvs []string) (map[string]string, map[string]int) {
@@ -766,7 +767,10 @@ func TestRunnerEnvCacheVarsAndZeroFallbacks(t *testing.T) {
 		if got["HOME"] != DefaultRunnerHome {
 			t.Fatalf("HOME = %q, want %q", got["HOME"], DefaultRunnerHome)
 		}
-		if counts["AGENT_TOOLSDIRECTORY"] != 1 || counts["XDG_CACHE_HOME"] != 1 {
+		if got["PLAYWRIGHT_SKIP_BROWSER_GC"] != "1" {
+			t.Fatalf("PLAYWRIGHT_SKIP_BROWSER_GC = %q, want 1", got["PLAYWRIGHT_SKIP_BROWSER_GC"])
+		}
+		if counts["AGENT_TOOLSDIRECTORY"] != 1 || counts["XDG_CACHE_HOME"] != 1 || counts["PLAYWRIGHT_SKIP_BROWSER_GC"] != 1 {
 			t.Fatalf("expected exactly 1 entry each for cache env vars, got counts=%v", counts)
 		}
 		for _, perLangVar := range []string{
@@ -790,7 +794,7 @@ func TestRunnerEnvCacheVarsAndZeroFallbacks(t *testing.T) {
 			RunnerHome:   "/custom/runner",
 			ToolcacheDir: "/custom/toolcache",
 		}
-		got, _ := envMap(RunnerEnv(cfg, baseEnv))
+		got, counts := envMap(RunnerEnv(cfg, baseEnv))
 		if got["AGENT_TOOLSDIRECTORY"] != "/custom/toolcache" {
 			t.Fatalf("AGENT_TOOLSDIRECTORY = %q, want /custom/toolcache", got["AGENT_TOOLSDIRECTORY"])
 		}
@@ -799,6 +803,12 @@ func TestRunnerEnvCacheVarsAndZeroFallbacks(t *testing.T) {
 		}
 		if got["HOME"] != "/custom/runner" {
 			t.Fatalf("HOME = %q, want /custom/runner", got["HOME"])
+		}
+		if got["PLAYWRIGHT_SKIP_BROWSER_GC"] != "1" {
+			t.Fatalf("PLAYWRIGHT_SKIP_BROWSER_GC = %q, want 1", got["PLAYWRIGHT_SKIP_BROWSER_GC"])
+		}
+		if counts["PLAYWRIGHT_SKIP_BROWSER_GC"] != 1 {
+			t.Fatalf("expected exactly 1 PLAYWRIGHT_SKIP_BROWSER_GC entry, got counts=%v", counts)
 		}
 	})
 }
